@@ -922,6 +922,18 @@ func (a *App) listenToKeyboard() {
 	for {
 		select {
 		case <-ticker.C:
+			// Clear stale unsuppressed modifier state (e.g. if a key-up was missed in an elevated window).
+			shortcutTick := getCachedKeyboardShortcutConfig()
+			if shortcutTick.key1Rawcode != 255 {
+				if lCtrlPressed && !isWinRawcode(shortcutTick.key1Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key1Rawcode) {
+					lCtrlPressed = false
+				}
+				if lWinPressed && !isWinRawcode(shortcutTick.key2Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key2Rawcode) {
+					lWinPressed = false
+				}
+				a.setShortcutKeysDown(lCtrlPressed || lWinPressed)
+			}
+
 			// Periodically refresh keybind configuration from disk
 			cfg = loadConfig()
 			cacheKeyboardShortcutConfig(cfg)
@@ -1061,15 +1073,23 @@ func (a *App) listenToKeyboard() {
 				if isSameHotkeyKey(ev.rawcode, currentKey1Rawcode) {
 					if ev.down {
 						lCtrlPressed = true
-					} else if !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey1Rawcode) {
+					} else {
 						lCtrlPressed = false
 					}
 				} else if isSameHotkeyKey(ev.rawcode, currentKey2Rawcode) {
 					if ev.down {
 						lWinPressed = true
-					} else if !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey2Rawcode) {
+					} else {
 						lWinPressed = false
 					}
+				}
+
+				// Guard against missed key-up events (e.g. elevated windows or UAC) for unsuppressed keys.
+				if lCtrlPressed && !isWinRawcode(currentKey1Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey1Rawcode) {
+					lCtrlPressed = false
+				}
+				if lWinPressed && !isWinRawcode(currentKey2Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey2Rawcode) {
+					lWinPressed = false
 				}
 
 				a.setShortcutKeysDown(lCtrlPressed || lWinPressed)
@@ -1199,6 +1219,17 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 						otherHotkeyDown = (pressed[vkLWin] || pressed[vkRWin]) && pressed[160]
 					}
 				} else {
+					// Prune stale unsuppressed modifier state in case a key-up was missed (e.g. elevated window).
+					for _, k := range []uint16{key1Rawcode, key2Rawcode} {
+						if !isWinRawcode(k) && !isUnsuppressedHotkeyKeyPhysicallyDown(k) {
+							if isCtrlRawcode(k) {
+								delete(pressed, vkLControl)
+								delete(pressed, vkRControl)
+							} else {
+								delete(pressed, k)
+							}
+						}
+					}
 					hotkeyUsesThisWin = isWinRawcode(rawcode) && (isSameHotkeyKey(rawcode, key1Rawcode) || isSameHotkeyKey(rawcode, key2Rawcode))
 					isHotkeyKey = isSameHotkeyKey(rawcode, key1Rawcode) || isSameHotkeyKey(rawcode, key2Rawcode)
 					otherHotkeyDown = isOtherHotkeyDown(pressed, rawcode, key1Rawcode, key2Rawcode)
