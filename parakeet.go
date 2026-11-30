@@ -45,6 +45,8 @@ var (
 	parakeetStateLayers int64
 	parakeetStateHidden int64
 	parakeetCachedDir   string
+	parakeetCachedEng   string
+	parakeetCachedGPU   string
 	parakeetPreIn       []string
 	parakeetPreOut      []string
 	parakeetEncIn       []string
@@ -183,7 +185,9 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 	parakeetMutex.Lock()
 	defer parakeetMutex.Unlock()
 
-	if parakeetCachedDir == modelDir && parakeetEncoder != nil && parakeetDecoder != nil && parakeetPreproc != nil {
+	cfg := loadConfig()
+	if parakeetCachedDir == modelDir && parakeetCachedEng == cfg.ProcessingEngine && parakeetCachedGPU == cfg.SelectedGPU &&
+		parakeetEncoder != nil && parakeetDecoder != nil && parakeetPreproc != nil {
 		return nil
 	}
 
@@ -267,6 +271,15 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 	}
 	defer opts.Destroy()
 
+	if cfg.ProcessingEngine == "vulkan" {
+		gpuIndex := resolveDirectMLDeviceIndex(cfg.SelectedGPU)
+		if errDML := opts.AppendExecutionProviderDirectML(gpuIndex); errDML != nil {
+			fmt.Printf("[Parakeet] Warning: Failed to enable DirectML on DXGI GPU %d (falling back to CPU): %v\n", gpuIndex, errDML)
+		} else {
+			fmt.Printf("[Parakeet] Enabled ONNX GPU acceleration (DirectML) on DXGI GPU %d\n", gpuIndex)
+		}
+	}
+
 	preInNames, preOutNames := ioNames(preIns), ioNames(preOuts)
 	encInNames, encOutNames := ioNames(encIns), ioNames(encOuts)
 	decInNames, decOutNames := ioNames(decIns), ioNames(decOuts)
@@ -298,6 +311,8 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 	parakeetEncIn, parakeetEncOut = encInNames, encOutNames
 	parakeetDecIn, parakeetDecOut = decInNames, decOutNames
 	parakeetCachedDir = modelDir
+	parakeetCachedEng = cfg.ProcessingEngine
+	parakeetCachedGPU = cfg.SelectedGPU
 
 	fmt.Printf("Successfully loaded Parakeet ONNX model from %s (vocab=%d, state=[%d,1,%d])\n", modelDir, vocab.size, stateLayers, stateHidden)
 	return nil

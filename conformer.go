@@ -275,25 +275,17 @@ func initOrReuseSessionsLocked(cfg Config) error {
 	}
 	defer options.Destroy()
 
-	// Try to enable DirectML for GPU acceleration
+	// Try to enable DirectML for GPU acceleration using DXGI adapter index
 	gpuIndex := 0
 	gpuEnabled := false
 	if cfg.ProcessingEngine == "vulkan" {
-		if cfg.SelectedGPU != "Default" {
-			gpus := GetGPUDevicesList()
-			for i, name := range gpus {
-				if name == cfg.SelectedGPU {
-					gpuIndex = i
-					break
-				}
-			}
-		}
+		gpuIndex = resolveDirectMLDeviceIndex(cfg.SelectedGPU)
 
 		errDML := options.AppendExecutionProviderDirectML(gpuIndex)
 		if errDML != nil {
-			fmt.Printf("Warning: Failed to enable DirectML on GPU %d for %s (falling back to CPU): %v\n", gpuIndex, filepath.Base(modelPath), errDML)
+			fmt.Printf("Warning: Failed to enable DirectML on DXGI GPU %d for %s (falling back to CPU): %v\n", gpuIndex, filepath.Base(modelPath), errDML)
 		} else {
-			fmt.Printf("Successfully enabled ONNX GPU acceleration (DirectML) on GPU %d for %s\n", gpuIndex, filepath.Base(modelPath))
+			fmt.Printf("Successfully enabled ONNX GPU acceleration (DirectML) on DXGI GPU %d for %s\n", gpuIndex, filepath.Base(modelPath))
 			gpuEnabled = true
 		}
 	}

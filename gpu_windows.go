@@ -1,0 +1,234 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	dxgiDLL             = syscall.NewLazyDLL("dxgi.dll")
+	procCreateDXGIFact1 = dxgiDLL.NewProc("CreateDXGIFactory1")
+	procSetEnvVarW      = kernel32.NewProc("SetEnvironmentVariableW")
+	vulkanLineRegex     = regexp.MustCompile(`^\s*Vulkan\d+:\s*(.+)$`)
+	vulkanMemSuffixRe   = regexp.MustCompile(`\s*\(\d+\s*MiB,\s*\d+\s*MiB\s+free\)\s*$`)
+)
+
+// setEnvBoth updates both Go's process env cache and the Win32 environment block
+// so native C/C++ DLLs calling getenv() see the updated value before init.
+func setEnvBoth(key, val string) {
+	_ = os.Setenv(key, val)
+	kPtr, errK := syscall.UTF16PtrFromString(key)
+	vPtr, errV := syscall.UTF16PtrFromString(val)
+	if errK == nil && errV == nil {
+		_, _, _ = procSetEnvVarW.Call(uintptr(unsafe.Pointer(kPtr)), uintptr(unsafe.Pointer(vPtr)))
+	}
+}
+
+// unsetEnvBoth removes key from both Go's env cache and the Win32 environment block.
+func unsetEnvBoth(key string) {
+	_ = os.Unsetenv(key)
+	if kPtr, err := syscall.UTF16PtrFromString(key); err == nil {
+		_, _, _ = procSetEnvVarW.Call(uintptr(unsafe.Pointer(kPtr)), 0)
+	}
+}
+
+// listVulkanDevicesFromLlamaServer enumerates Vulkan GPUs via llama-server.exe
+// in a child process so ggml-vulkan.dll is not prematurely initialized in-process.
+func listVulkanDevicesFromLlamaServer() ([]string, bool) {
+	exePath := findLlamaServerExe()
+	if exePath == "" {
+		return nil, false
+	}
+
+	cmd := exec.Command(exePath, "--list-devices")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000,
+	}
+
+	dllDir := filepath.Dir(exePath)
+	if !strings.HasSuffix(strings.ToLower(dllDir), "dll") {
+		candidateDll := filepath.Join(dllDir, "dll")
+		if _, err := os.Stat(candidateDll); err == nil {
+			dllDir = candidateDll
+		}
+	}
+
+	var env []string
+	for _, entry := range os.Environ() {
+		upper := strings.ToUpper(entry)
+		if strings.HasPrefix(upper, "GGML_VK_VISIBLE_DEVICES=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, fmt.Sprintf("PATH=%s;%s", dllDir, os.Getenv("PATH")))
+	cmd.Env = env
+
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+
+	var devices []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		m := vulkanLineRegex.FindStringSubmatch(line)
+		if len(m) < 2 {
+			continue
+		}
+		name := strings.TrimSpace(vulkanMemSuffixRe.ReplaceAllString(m[1], ""))
+		if name != "" {
+			devices = append(devices, name)
+		}
+	}
+	if len(devices) == 0 {
+		return nil, false
+	}
+	return devices, true
+}
+
+// resolveVulkanGPUIndex returns the Vulkan device index matching selectedGPU, or 0.
+func resolveVulkanGPUIndex(selectedGPU string) int {
+	if selectedGPU == "" || selectedGPU == "Default" {
+		return 0
+	}
+	gpus := GetGPUDevicesList()
+	for i, name := range gpus {
+		if name == selectedGPU {
+			return i
+		}
+	}
+	for i, name := range gpus {
+		if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(selectedGPU)) {
+			return i
+		}
+	}
+	return 0
+}
+
+// configureProcessVulkanDevice sets GGML_VK_VISIBLE_DEVICES before in-process
+// Whisper Vulkan initialization, returning the gpu_device index to pass to Whisper.
+func configureProcessVulkanDevice(engine, selectedGPU string) int {
+	if engine == "vulkan" && selectedGPU != "" && selectedGPU != "Default" {
+		gpuIndex := resolveVulkanGPUIndex(selectedGPU)
+		setEnvBoth("GGML_VK_VISIBLE_DEVICES", strconv.Itoa(gpuIndex))
+		// With GGML_VK_VISIBLE_DEVICES filtering to one GPU, it becomes Vulkan0.
+		return 0
+	}
+	unsetEnvBoth("GGML_VK_VISIBLE_DEVICES")
+	return 0
+}
+
+type dxgiGUID struct {
+	Data1 uint32
+	Data2 uint16
+	Data3 uint16
+	Data4 [8]byte
+}
+
+type dxgiAdapterDesc1 struct {
+	Description           [128]uint16
+	VendorId              uint32
+	DeviceId              uint32
+	SubSysId              uint32
+	Revision              uint32
+	DedicatedVideoMemory  uint64
+	DedicatedSystemMemory uint64
+	SharedSystemMemory    uint64
+	AdapterLuid           [2]uint32
+	Flags                 uint32
+}
+
+type comObject struct {
+	vtbl *[16]uintptr
+}
+
+func normalizeGPUName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "(r)", "")
+	s = strings.ReplaceAll(s, "(tm)", "")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// resolveDirectMLDeviceIndex maps a Vulkan-selected GPU name to its DXGI adapter
+// index for ONNX Runtime DirectML, because DXGI ordering can differ from Vulkan.
+func resolveDirectMLDeviceIndex(selectedGPU string) int {
+	if selectedGPU == "" || selectedGPU == "Default" {
+		return 0
+	}
+
+	iidFactory1 := dxgiGUID{
+		Data1: 0x770aae78,
+		Data2: 0xf26f,
+		Data3: 0x4dba,
+		Data4: [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87},
+	}
+
+	var factory *comObject
+	hr, _, _ := procCreateDXGIFact1.Call(
+		uintptr(unsafe.Pointer(&iidFactory1)),
+		uintptr(unsafe.Pointer(&factory)),
+	)
+	if hr != 0 || factory == nil {
+		return 0
+	}
+	defer syscall.SyscallN(factory.vtbl[2], uintptr(unsafe.Pointer(factory))) // Release
+
+	targetNorm := normalizeGPUName(selectedGPU)
+	fallbackIdx := -1
+
+	for idx := uint32(0); ; idx++ {
+		var adapter *comObject
+		// IDXGIFactory1::EnumAdapters1 is vtable slot 12
+		hrEnum, _, _ := syscall.SyscallN(
+			factory.vtbl[12],
+			uintptr(unsafe.Pointer(factory)),
+			uintptr(idx),
+			uintptr(unsafe.Pointer(&adapter)),
+		)
+		if hrEnum != 0 || adapter == nil {
+			break
+		}
+
+		var desc dxgiAdapterDesc1
+		// IDXGIAdapter1::GetDesc1 is vtable slot 10
+		hrDesc, _, _ := syscall.SyscallN(
+			adapter.vtbl[10],
+			uintptr(unsafe.Pointer(adapter)),
+			uintptr(unsafe.Pointer(&desc)),
+		)
+		syscall.SyscallN(adapter.vtbl[2], uintptr(unsafe.Pointer(adapter))) // Release
+
+		if hrDesc != 0 {
+			continue
+		}
+		// Skip DXGI_ADAPTER_FLAG_SOFTWARE (2)
+		if desc.Flags&2 != 0 {
+			continue
+		}
+
+		name := strings.TrimSpace(syscall.UTF16ToString(desc.Description[:]))
+		if strings.EqualFold(name, strings.TrimSpace(selectedGPU)) {
+			return int(idx)
+		}
+		if fallbackIdx == -1 && targetNorm != "" {
+			norm := normalizeGPUName(name)
+			if norm == targetNorm || strings.Contains(norm, targetNorm) || strings.Contains(targetNorm, norm) {
+				fallbackIdx = int(idx)
+			}
+		}
+	}
+
+	if fallbackIdx >= 0 {
+		return fallbackIdx
+	}
+	return 0
+}

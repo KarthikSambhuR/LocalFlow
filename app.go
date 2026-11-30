@@ -139,6 +139,7 @@ var settingsLLMState = struct {
 	cmd         *exec.Cmd
 	port        int
 	activeModel string
+	runningCfg  Config
 }{}
 
 func NewApp() *App {
@@ -331,19 +332,41 @@ func isMeetingLLMBusy() bool {
 	return time.Now().Unix()-ts < 300 // 5 minutes grace window
 }
 
+func llmConfigMatches(running, target Config) bool {
+	return running.ProcessingEngine == target.ProcessingEngine &&
+		running.SelectedGPU == target.SelectedGPU &&
+		running.LLMContextSize == target.LLMContextSize
+}
+
 func getOrStartLLMServer(cfg Config) int {
+	globalAppMutex.Lock()
+	a := globalApp
+	globalAppMutex.Unlock()
+
 	// 1. Check if a healthy llama-server is ALREADY running (pill overlay, prior start, etc.)
+	//    Only reuse it if its GPU/engine/context settings also match the current config.
 	if existingPort := findActiveLlamaServerPort(); existingPort > 0 {
 		loadedModel := getLlamaServerLoadedModel(existingPort)
-		if cfg.LLMActiveModel == "" || loadedModel == "" || strings.EqualFold(loadedModel, cfg.LLMActiveModel) {
+		modelMatches := cfg.LLMActiveModel == "" || loadedModel == "" || strings.EqualFold(loadedModel, cfg.LLMActiveModel)
+		settingsMatch := true
+		if a != nil {
+			a.llmMutex.Lock()
+			if a.llmCmd != nil && a.llmCmd.Process != nil {
+				settingsMatch = llmConfigMatches(a.runningLLMConfig, cfg)
+			}
+			a.llmMutex.Unlock()
+		} else {
+			settingsLLMState.Lock()
+			if settingsLLMState.cmd != nil && settingsLLMState.cmd.Process != nil {
+				settingsMatch = llmConfigMatches(settingsLLMState.runningCfg, cfg)
+			}
+			settingsLLMState.Unlock()
+		}
+		if modelMatches && settingsMatch {
 			writeLlamaServerPort(existingPort)
 			return existingPort
 		}
 	}
-
-	globalAppMutex.Lock()
-	a := globalApp
-	globalAppMutex.Unlock()
 
 	// --- Fast path: pill overlay process owns an App with LLM state ---
 	if a != nil {
@@ -351,14 +374,17 @@ func getOrStartLLMServer(cfg Config) int {
 		port := a.llmPort
 		isRunning := a.llmCmd != nil && a.llmCmd.Process != nil
 		activeModel := ""
+		var runningCfg Config
 		if isRunning {
 			activeModel = a.runningLLMConfig.LLMActiveModel
+			runningCfg = a.runningLLMConfig
 		}
 		a.llmMutex.Unlock()
 
 		if isRunning && port > 0 && isLlamaServerHealthy(port) {
-			if activeModel != "" && activeModel != cfg.LLMActiveModel {
-				fmt.Printf("LLM configuration changed (was %s, need %s), restarting llama-server...\n", activeModel, cfg.LLMActiveModel)
+			if (activeModel != "" && activeModel != cfg.LLMActiveModel) || !llmConfigMatches(runningCfg, cfg) {
+				fmt.Printf("LLM configuration changed (model %s -> %s, engine %s -> %s, GPU %s -> %s), restarting llama-server...\n",
+					activeModel, cfg.LLMActiveModel, runningCfg.ProcessingEngine, cfg.ProcessingEngine, runningCfg.SelectedGPU, cfg.SelectedGPU)
 				a.startLLMServer(cfg)
 			} else {
 				writeLlamaServerPort(port)
@@ -390,11 +416,13 @@ func getOrStartLLMServer(cfg Config) int {
 	port := settingsLLMState.port
 	isRunning := settingsLLMState.cmd != nil && settingsLLMState.cmd.Process != nil
 	activeModel := settingsLLMState.activeModel
+	runningCfg := settingsLLMState.runningCfg
 	settingsLLMState.Unlock()
 
 	if isRunning && port > 0 && isLlamaServerHealthy(port) {
-		if activeModel != "" && activeModel != cfg.LLMActiveModel {
-			fmt.Printf("Settings LLM configuration changed (was %s, need %s), restarting llama-server...\n", activeModel, cfg.LLMActiveModel)
+		if (activeModel != "" && activeModel != cfg.LLMActiveModel) || !llmConfigMatches(runningCfg, cfg) {
+			fmt.Printf("Settings LLM configuration changed (model %s -> %s, engine %s -> %s, GPU %s -> %s), restarting llama-server...\n",
+				activeModel, cfg.LLMActiveModel, runningCfg.ProcessingEngine, cfg.ProcessingEngine, runningCfg.SelectedGPU, cfg.SelectedGPU)
 			startSettingsLLMServer(cfg)
 		} else {
 			writeLlamaServerPort(port)
@@ -480,15 +508,7 @@ func launchLlamaServerProcess(cfg Config, modelsDir string, isGemmaAudioSTT bool
 	gpuIndex := 0
 	if cfg.ProcessingEngine == "vulkan" {
 		gpuLayers = 999
-		if cfg.SelectedGPU != "Default" {
-			gpus := GetGPUDevicesList()
-			for i, name := range gpus {
-				if name == cfg.SelectedGPU {
-					gpuIndex = i
-					break
-				}
-			}
-		}
+		gpuIndex = resolveVulkanGPUIndex(cfg.SelectedGPU)
 	}
 
 	ctxSize := cfg.LLMContextSize
@@ -520,7 +540,13 @@ func launchLlamaServerProcess(cfg Config, modelsDir string, isGemmaAudioSTT bool
 		CreationFlags: 0x08000000,
 	}
 
-	env := os.Environ()
+	var env []string
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(strings.ToUpper(entry), "GGML_VK_VISIBLE_DEVICES=") {
+			continue
+		}
+		env = append(env, entry)
+	}
 	dllDir := filepath.Dir(exePath)
 	if !strings.HasSuffix(strings.ToLower(dllDir), "dll") {
 		candidateDll := filepath.Join(dllDir, "dll")
@@ -599,6 +625,7 @@ func startSettingsLLMServer(cfg Config) {
 	settingsLLMState.cmd = cmd
 	settingsLLMState.port = 0
 	settingsLLMState.activeModel = activeLLM
+	settingsLLMState.runningCfg = cfg
 }
 
 // findLlamaServerExe locates llama-server.exe in CWD, the executable directory
@@ -715,28 +742,6 @@ func (a *App) listenToKeyboard() {
 	}
 	cfg := loadConfig()
 	activeMicName := cfg.ActiveMicrophone
-
-	var selectedID unsafe.Pointer
-	if activeMicName != "" && activeMicName != "Default" {
-		devices, err := mctx.Devices(malgo.Capture)
-		if err == nil {
-			for _, info := range devices {
-				if info.Name() == activeMicName {
-					selectedID = info.ID.Pointer()
-					break
-				}
-			}
-		}
-	}
-
-	deviceConfig := malgo.DefaultDeviceConfig(malgo.Capture)
-	deviceConfig.Capture.Format = malgo.FormatF32
-	deviceConfig.Capture.Channels = 1
-	deviceConfig.SampleRate = 16000
-	if selectedID != nil {
-		deviceConfig.Capture.DeviceID = selectedID
-	}
-
 	var device *malgo.Device
 
 	var lastVolEmit time.Time
@@ -777,10 +782,50 @@ func (a *App) listenToKeyboard() {
 		}
 	}
 
-	device, err = malgo.InitDevice(mctx.Context, deviceConfig, malgo.DeviceCallbacks{Data: onRec})
-	if err != nil {
-		fmt.Println("Error initializing audio device:", err)
+	initCaptureDevice := func(micName string) {
+		if device != nil {
+			device.Uninit()
+			device = nil
+		}
+		if mctx == nil {
+			return
+		}
+
+		var selectedID unsafe.Pointer
+		if micName != "" && micName != "Default" {
+			devices, err := mctx.Devices(malgo.Capture)
+			if err == nil {
+				for _, info := range devices {
+					if info.Name() == micName {
+						selectedID = info.ID.Pointer()
+						break
+					}
+				}
+			}
+		}
+
+		micConfig := malgo.DefaultDeviceConfig(malgo.Capture)
+		micConfig.Capture.Format = malgo.FormatF32
+		micConfig.Capture.Channels = 1
+		micConfig.SampleRate = 16000
+		if selectedID != nil {
+			micConfig.Capture.DeviceID = selectedID
+		}
+
+		dev, err := malgo.InitDevice(mctx.Context, micConfig, malgo.DeviceCallbacks{Data: onRec})
+		if err != nil && selectedID != nil {
+			fmt.Println("Error initializing selected audio device, falling back to default:", err)
+			micConfig.Capture.DeviceID = nil
+			dev, err = malgo.InitDevice(mctx.Context, micConfig, malgo.DeviceCallbacks{Data: onRec})
+		}
+		if err != nil {
+			fmt.Println("Error initializing audio device:", err)
+			return
+		}
+		device = dev
 	}
+
+	initCaptureDevice(activeMicName)
 	deviceOps := make(chan func(), 32)
 	go func() {
 		for operation := range deviceOps {
@@ -823,6 +868,11 @@ func (a *App) listenToKeyboard() {
 		// Keep accepting samples briefly after key release to capture trailing speech.
 		go func() {
 			defer func() {
+				if r := recover(); r != nil {
+					fmt.Printf("Recovered from panic during transcription: %v\n", r)
+					runtime.EventsEmit(a.ctx, "recording-done")
+					a.scheduleOverlayHide(1800 * time.Millisecond)
+				}
 				a.mutex.Lock()
 				isProcessing = false
 				a.mutex.Unlock()
@@ -839,9 +889,11 @@ func (a *App) listenToKeyboard() {
 			}
 
 			a.mutex.Lock()
-			// Add a tiny silence pad just in case even with the trailing window it's below Whisper minimums
-			padding := make([]float32, 1600)
-			a.audioBuffer = append(a.audioBuffer, padding...)
+			// Only pad if we actually captured audio; otherwise leave empty so transcribe() aborts cleanly.
+			if len(a.audioBuffer) > 0 {
+				padding := make([]float32, 1600)
+				a.audioBuffer = append(a.audioBuffer, padding...)
+			}
 			acceptingUntil = time.Time{}
 			a.streamingActive = false
 			a.mutex.Unlock()
@@ -891,37 +943,7 @@ func (a *App) listenToKeyboard() {
 					activeMicName = cfg.ActiveMicrophone
 					micName := activeMicName
 					deviceOps <- func() {
-						if device != nil {
-							device.Uninit()
-							device = nil
-						}
-
-						var selectedID unsafe.Pointer
-						if micName != "" && micName != "Default" {
-							devices, err := mctx.Devices(malgo.Capture)
-							if err == nil {
-								for _, info := range devices {
-									if info.Name() == micName {
-										selectedID = info.ID.Pointer()
-										break
-									}
-								}
-							}
-						}
-
-						micConfig := malgo.DefaultDeviceConfig(malgo.Capture)
-						micConfig.Capture.Format = malgo.FormatF32
-						micConfig.Capture.Channels = 1
-						micConfig.SampleRate = 16000
-						if selectedID != nil {
-							micConfig.Capture.DeviceID = selectedID
-						}
-
-						var err error
-						device, err = malgo.InitDevice(mctx.Context, micConfig, malgo.DeviceCallbacks{Data: onRec})
-						if err != nil {
-							fmt.Println("Error reinitializing audio device:", err)
-						}
+						initCaptureDevice(micName)
 					}
 				}
 			}
@@ -1089,11 +1111,35 @@ func (a *App) listenToKeyboard() {
 				// Tell UI to show the INITIALIZING spinner
 				runtime.EventsEmit(a.ctx, "recording-state", "initializing")
 
+				micName := activeMicName
 				deviceOps <- func() {
+					if device == nil {
+						initCaptureDevice(micName)
+					}
+					var startErr error
 					if device != nil {
-						if err := device.Start(); err != nil {
-							fmt.Println("Error starting audio device:", err)
+						startErr = device.Start()
+						if startErr != nil {
+							fmt.Println("Error starting audio device, reinitializing:", startErr)
+							initCaptureDevice(micName)
+							if device != nil {
+								startErr = device.Start()
+							}
 						}
+					}
+					if device == nil || startErr != nil {
+						if startErr != nil {
+							fmt.Println("Error starting audio device after reinit:", startErr)
+						}
+						a.mutex.Lock()
+						isRecording = false
+						acceptingUntil = time.Time{}
+						a.audioBuffer = nil
+						a.streamingActive = false
+						a.mutex.Unlock()
+						go a.restoreSystemAudio()
+						runtime.EventsEmit(a.ctx, "recording-done")
+						a.scheduleOverlayHide(1800 * time.Millisecond)
 					}
 				}
 
@@ -1531,16 +1577,7 @@ func (a *App) ensureWhisperLoaded(cfg Config, activeModel string) bool {
 	defer C.free(unsafe.Pointer(modelPathC))
 	params := C.whisper_context_default_params()
 	params.use_gpu = C.bool(engine == "vulkan")
-	gpuIndex := 0
-	if engine == "vulkan" && cfg.SelectedGPU != "Default" {
-		gpus := GetGPUDevicesList()
-		for i, name := range gpus {
-			if name == cfg.SelectedGPU {
-				gpuIndex = i
-				break
-			}
-		}
-	}
+	gpuIndex := configureProcessVulkanDevice(engine, cfg.SelectedGPU)
 	params.gpu_device = C.int(gpuIndex)
 	a.whisperCtx = C.whisper_init_from_file_with_params(modelPathC, params)
 	actualEngine := engine
@@ -1980,6 +2017,9 @@ func (a *App) scheduleOverlayHide(fallbackDelay time.Duration) {
 }
 
 func GetGPUDevicesList() []string {
+	if list, ok := listVulkanDevicesFromLlamaServer(); ok {
+		return list
+	}
 	count := int(C.ggml_backend_vk_get_device_count())
 	fmt.Printf("GetGPUDevicesList: count=%d\n", count)
 	var list []string

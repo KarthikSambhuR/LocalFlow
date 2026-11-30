@@ -22,6 +22,7 @@ var (
 	meetingWhisperMutex sync.Mutex
 	meetingLoadedModel  string
 	meetingLoadedEngine string
+	meetingLoadedGPU    string
 )
 
 func getMeetingWhisperContext(cfg Config, modelName string) *C.struct_whisper_context {
@@ -33,7 +34,7 @@ func getMeetingWhisperContext(cfg Config, modelName string) *C.struct_whisper_co
 		engine = "cpu"
 	}
 
-	if meetingWhisperCtx != nil && meetingLoadedModel == modelName && meetingLoadedEngine == engine {
+	if meetingWhisperCtx != nil && meetingLoadedModel == modelName && meetingLoadedEngine == engine && meetingLoadedGPU == cfg.SelectedGPU {
 		return meetingWhisperCtx
 	}
 
@@ -42,6 +43,7 @@ func getMeetingWhisperContext(cfg Config, modelName string) *C.struct_whisper_co
 		meetingWhisperCtx = nil
 		meetingLoadedModel = ""
 		meetingLoadedEngine = ""
+		meetingLoadedGPU = ""
 	}
 
 	dataDir := getDataDir(cfg)
@@ -70,16 +72,7 @@ func getMeetingWhisperContext(cfg Config, modelName string) *C.struct_whisper_co
 
 	params := C.whisper_context_default_params()
 	params.use_gpu = C.bool(engine == "vulkan")
-	gpuIndex := 0
-	if engine == "vulkan" && cfg.SelectedGPU != "Default" {
-		gpus := GetGPUDevicesList()
-		for i, name := range gpus {
-			if name == cfg.SelectedGPU {
-				gpuIndex = i
-				break
-			}
-		}
-	}
+	gpuIndex := configureProcessVulkanDevice(engine, cfg.SelectedGPU)
 	params.gpu_device = C.int(gpuIndex)
 
 	ctx := C.whisper_init_from_file_with_params(modelPathC, params)
@@ -102,7 +95,8 @@ func getMeetingWhisperContext(cfg Config, modelName string) *C.struct_whisper_co
 	meetingWhisperCtx = ctx
 	meetingLoadedModel = modelName
 	meetingLoadedEngine = engine
-	fmt.Printf("[Meeting STT] Successfully loaded Whisper model: %s (engine: %s)\n", modelName, engine)
+	meetingLoadedGPU = cfg.SelectedGPU
+	fmt.Printf("[Meeting STT] Successfully loaded Whisper model: %s (engine: %s, GPU: %s)\n", modelName, engine, cfg.SelectedGPU)
 	return meetingWhisperCtx
 }
 

@@ -23,12 +23,7 @@ echo Copying browser companion extension to payload...
 powershell -Command "Copy-Item -Path 'extension' -Destination 'temp_payload\extension' -Recurse"
 
 echo [2.5/4] Copying GCC runtime DLL dependencies...
-copy "C:\Enviornment\MinGW\x86_64-w64-mingw32\lib\gcc\x86_64-w64-mingw32\15.2.0\libstdc++-6-x64.dll" "temp_payload\"
-copy "C:\Enviornment\MinGW\x86_64-w64-mingw32\lib\gcc\x86_64-w64-mingw32\15.2.0\libstdc++-6-x64.dll" "temp_payload\lib\"
-copy "C:\Enviornment\MinGW\bin\libgcc_s_seh-1.dll" "temp_payload\"
-copy "C:\Enviornment\MinGW\bin\libgcc_s_seh-1.dll" "temp_payload\lib\"
-copy "C:\Enviornment\MinGW\bin\libwinpthread-1.dll" "temp_payload\"
-copy "C:\Enviornment\MinGW\bin\libwinpthread-1.dll" "temp_payload\lib\"
+powershell -Command "$gcc = (Get-Command gcc -ErrorAction Stop).Source; $binDir = Split-Path $gcc; foreach ($dll in @('libstdc++-6.dll','libgcc_s_seh-1.dll','libwinpthread-1.dll','libgomp-1.dll')) { $p = Join-Path $binDir $dll; if (Test-Path $p) { Copy-Item $p 'temp_payload\' -Force; Copy-Item $p 'temp_payload\lib\' -Force } }"
 
 echo.
 echo Waiting for file locks to release...
