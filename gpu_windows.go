@@ -111,6 +111,16 @@ func resolveVulkanGPUIndex(selectedGPU string) int {
 			return i
 		}
 	}
+	targetNorm := normalizeGPUName(selectedGPU)
+	if targetNorm != "" {
+		for i, name := range gpus {
+			norm := normalizeGPUName(name)
+			if norm == targetNorm || strings.Contains(norm, targetNorm) || strings.Contains(targetNorm, norm) {
+				return i
+			}
+		}
+	}
+	fmt.Printf("[GPU] Warning: selected Vulkan GPU %q not found in %v, falling back to index 0\n", selectedGPU, gpus)
 	return 0
 }
 
@@ -120,8 +130,10 @@ func configureProcessVulkanDevice(engine, selectedGPU string) int {
 	if engine == "vulkan" && selectedGPU != "" && selectedGPU != "Default" {
 		gpuIndex := resolveVulkanGPUIndex(selectedGPU)
 		setEnvBoth("GGML_VK_VISIBLE_DEVICES", strconv.Itoa(gpuIndex))
-		// With GGML_VK_VISIBLE_DEVICES filtering to one GPU, it becomes Vulkan0.
-		return 0
+		fmt.Printf("[GPU] Configured Vulkan device: %q -> index %d (GGML_VK_VISIBLE_DEVICES=%d)\n", selectedGPU, gpuIndex, gpuIndex)
+		// Return gpuIndex when callers need the explicit device index, or 0 when
+		// GGML_VK_VISIBLE_DEVICES filters the backend list down to a single device.
+		return gpuIndex
 	}
 	unsetEnvBoth("GGML_VK_VISIBLE_DEVICES")
 	return 0
