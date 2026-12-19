@@ -735,6 +735,8 @@ func (a *App) listenToKeyboard() {
 		lShiftPressed     = false
 		lF23Pressed       = false
 		copilotKeyPressed = false
+		lastKey1Down      time.Time
+		lastKey2Down      time.Time
 		acceptingUntil    time.Time
 	)
 	var modelEnsureInProgress atomic.Bool
@@ -944,12 +946,20 @@ func (a *App) listenToKeyboard() {
 		select {
 		case <-ticker.C:
 			// Clear stale unsuppressed modifier state (e.g. if a key-up was missed in an elevated window).
+			// Skip while actively recording and require an idle grace period so GetAsyncKeyState never
+			// races with a fresh key-down or interrupts a live dictation.
+			const staleKeyIdleGrace = 1500 * time.Millisecond
+			a.mutex.Lock()
+			recordingTick := isRecording
+			a.mutex.Unlock()
 			shortcutTick := getCachedKeyboardShortcutConfig()
-			if shortcutTick.key1Rawcode != 255 {
-				if lCtrlPressed && !isWinRawcode(shortcutTick.key1Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key1Rawcode) {
+			if !recordingTick && shortcutTick.key1Rawcode != 255 {
+				if lCtrlPressed && !isWinRawcode(shortcutTick.key1Rawcode) && time.Since(lastKey1Down) >= staleKeyIdleGrace && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key1Rawcode) {
+					fmt.Printf("[Keyboard] Cleared stale key1 state (rawcode=%d)\n", shortcutTick.key1Rawcode)
 					lCtrlPressed = false
 				}
-				if lWinPressed && !isWinRawcode(shortcutTick.key2Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key2Rawcode) {
+				if lWinPressed && !isWinRawcode(shortcutTick.key2Rawcode) && time.Since(lastKey2Down) >= staleKeyIdleGrace && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key2Rawcode) {
+					fmt.Printf("[Keyboard] Cleared stale key2 state (rawcode=%d)\n", shortcutTick.key2Rawcode)
 					lWinPressed = false
 				}
 				a.setShortcutKeysDown(lCtrlPressed || lWinPressed)
@@ -1090,25 +1100,32 @@ func (a *App) listenToKeyboard() {
 				a.setShortcutKeysDown(lWinPressed || lShiftPressed || lF23Pressed || copilotKeyPressed)
 				shouldBeRecording = (lWinPressed && lShiftPressed && lF23Pressed) || copilotKeyPressed
 			} else {
+				const staleKeyVerifyAfter = 150 * time.Millisecond
 				if isSameHotkeyKey(ev.rawcode, currentKey1Rawcode) {
 					if ev.down {
 						lCtrlPressed = true
+						lastKey1Down = time.Now()
 					} else {
 						lCtrlPressed = false
 					}
 				} else if isSameHotkeyKey(ev.rawcode, currentKey2Rawcode) {
 					if ev.down {
 						lWinPressed = true
+						lastKey2Down = time.Now()
 					} else {
 						lWinPressed = false
 					}
 				}
 
-				// Guard against missed key-up events (e.g. elevated windows or UAC) for unsuppressed keys.
-				if lCtrlPressed && !isWinRawcode(currentKey1Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey1Rawcode) {
+				// Guard against missed key-up events (e.g. elevated windows or UAC) for unsuppressed keys,
+				// but only after a short grace period so we never race Windows committing a fresh key-down
+				// to GetAsyncKeyState.
+				if lCtrlPressed && !isWinRawcode(currentKey1Rawcode) && time.Since(lastKey1Down) >= staleKeyVerifyAfter && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey1Rawcode) {
+					fmt.Printf("[Keyboard] Cleared stale key1 on event (rawcode=%d)\n", currentKey1Rawcode)
 					lCtrlPressed = false
 				}
-				if lWinPressed && !isWinRawcode(currentKey2Rawcode) && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey2Rawcode) {
+				if lWinPressed && !isWinRawcode(currentKey2Rawcode) && time.Since(lastKey2Down) >= staleKeyVerifyAfter && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey2Rawcode) {
+					fmt.Printf("[Keyboard] Cleared stale key2 on event (rawcode=%d)\n", currentKey2Rawcode)
 					lWinPressed = false
 				}
 
@@ -1240,21 +1257,6 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 						otherHotkeyDown = (pressed[vkLWin] || pressed[vkRWin]) && pressed[160]
 					}
 				} else {
-					// Prune stale unsuppressed modifier state in case a key-up was missed (e.g. elevated window).
-					// Never prune the key whose own key-down event is currently being processed.
-					for _, k := range []uint16{key1Rawcode, key2Rawcode} {
-						if isDown && isSameHotkeyKey(rawcode, k) {
-							continue
-						}
-						if !isWinRawcode(k) && !isUnsuppressedHotkeyKeyPhysicallyDown(k) {
-							if isCtrlRawcode(k) {
-								delete(pressed, vkLControl)
-								delete(pressed, vkRControl)
-							} else {
-								delete(pressed, k)
-							}
-						}
-					}
 					hotkeyUsesThisWin = isWinRawcode(rawcode) && (isSameHotkeyKey(rawcode, key1Rawcode) || isSameHotkeyKey(rawcode, key2Rawcode))
 					isHotkeyKey = isSameHotkeyKey(rawcode, key1Rawcode) || isSameHotkeyKey(rawcode, key2Rawcode)
 					otherHotkeyDown = isOtherHotkeyDown(pressed, rawcode, key1Rawcode, key2Rawcode)
