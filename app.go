@@ -916,6 +916,20 @@ func (a *App) listenToKeyboard() {
 	cacheKeyboardShortcutConfig(cfg)
 	activePillStyle := cfg.PillStyle
 
+	configCh := make(chan Config, 1)
+	go func() {
+		cfgTicker := time.NewTicker(1 * time.Second)
+		defer cfgTicker.Stop()
+		for range cfgTicker.C {
+			nextCfg := loadConfig()
+			cacheKeyboardShortcutConfig(nextCfg)
+			select {
+			case configCh <- nextCfg:
+			default:
+			}
+		}
+	}()
+
 	evChan := startSuppressingKeyboardHook(func() (uint16, uint16) {
 		// Low-level keyboard hooks are subject to a Windows timeout. Read an
 		// immutable in-memory snapshot here; never touch the config file.
@@ -941,9 +955,8 @@ func (a *App) listenToKeyboard() {
 				a.setShortcutKeysDown(lCtrlPressed || lWinPressed)
 			}
 
-			// Periodically refresh keybind configuration from disk
-			cfg = loadConfig()
-			cacheKeyboardShortcutConfig(cfg)
+		case nextCfg := <-configCh:
+			cfg = nextCfg
 			if cfg.PillStyle != activePillStyle {
 				activePillStyle = cfg.PillStyle
 				runtime.EventsEmit(a.ctx, "pill-style", activePillStyle)
