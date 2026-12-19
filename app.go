@@ -1183,7 +1183,7 @@ func (a *App) listenToKeyboard() {
 } // close func
 
 func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyEvent {
-	events := make(chan keyEvent, 256)
+	events := make(chan keyEvent, 1024)
 	pressed := make(map[uint16]bool)
 	var winDown bool
 	var winOwned bool
@@ -1228,7 +1228,11 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 					}
 				} else {
 					// Prune stale unsuppressed modifier state in case a key-up was missed (e.g. elevated window).
+					// Never prune the key whose own key-down event is currently being processed.
 					for _, k := range []uint16{key1Rawcode, key2Rawcode} {
+						if isDown && isSameHotkeyKey(rawcode, k) {
+							continue
+						}
 						if !isWinRawcode(k) && !isUnsuppressedHotkeyKeyPhysicallyDown(k) {
 							if isCtrlRawcode(k) {
 								delete(pressed, vkLControl)
@@ -1247,6 +1251,7 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 					select {
 					case events <- keyEvent{rawcode: rawcode, down: isDown}:
 					default:
+						fmt.Printf("[Keyboard] Warning: dropped key event rawcode=%d down=%v\n", rawcode, isDown)
 					}
 				}
 
@@ -1283,7 +1288,7 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 						winOwned = hotkeyUsesThisWin
 						winOwnedRawcode = rawcode
 						winReplayed = false
-						localFlowGesture = localFlowGesture || otherHotkeyDown
+						localFlowGesture = otherHotkeyDown
 						thirdKeySeen = false
 						if winOwned {
 							return 1
