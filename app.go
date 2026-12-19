@@ -44,8 +44,11 @@ const (
 	wmSysKeyDown = 0x0104
 	wmSysKeyUp   = 0x0105
 
-	llkhfInjected  = 0x00000010
-	keyeventfKeyup = 0x0002
+	llkhfInjected        = 0x00000010
+	keyeventfExtendedKey = 0x0001
+	keyeventfKeyup       = 0x0002
+	inputKeyboard        = 1
+	mapVKVKToVSC         = 0
 
 	vkLControl   = 0xA2
 	vkRControl   = 0xA3
@@ -698,8 +701,9 @@ func (a *App) startup(ctx context.Context) {
 	// 3. Open / create local SQLite database
 	initDB()
 
-	// 4. Initialize Whisper
-	a.ensureActiveModel()
+	// 4. Initialize active STT model asynchronously so tray and global keyboard hook
+	// are registered immediately (even on cold autostart).
+	go a.ensureActiveModel()
 
 	// 5. Setup System Tray
 	a.setupTray()
@@ -735,11 +739,7 @@ func (a *App) listenToKeyboard() {
 	)
 	var modelEnsureInProgress atomic.Bool
 
-	// 7. Initialize Microphone persistently (don't init/uninit on every key press)
-	mctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
-	if err != nil {
-		fmt.Println("Error initializing malgo context:", err)
-	}
+	var mctx *malgo.AllocatedContext
 	cfg := loadConfig()
 	activeMicName := cfg.ActiveMicrophone
 	var device *malgo.Device
@@ -788,7 +788,12 @@ func (a *App) listenToKeyboard() {
 			device = nil
 		}
 		if mctx == nil {
-			return
+			var err error
+			mctx, err = malgo.InitContext(nil, malgo.ContextConfig{}, nil)
+			if err != nil {
+				fmt.Println("Error initializing malgo context:", err)
+				return
+			}
 		}
 
 		var selectedID unsafe.Pointer
@@ -825,13 +830,15 @@ func (a *App) listenToKeyboard() {
 		device = dev
 	}
 
-	initCaptureDevice(activeMicName)
 	deviceOps := make(chan func(), 32)
 	go func() {
 		for operation := range deviceOps {
 			operation()
 		}
 	}()
+	deviceOps <- func() {
+		initCaptureDevice(activeMicName)
+	}
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -1126,6 +1133,7 @@ func (a *App) listenToKeyboard() {
 				}
 
 				// Show the window WITHOUT stealing focus
+				fmt.Printf("[Pill] Hotkey triggered, showing overlay (hwnd=0x%x)\n", getHWND())
 				go showWindowNoActivate()
 
 				// Tell UI to show the INITIALIZING spinner
@@ -1284,20 +1292,29 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 					if isUp {
 						winDown = false
 						if winOwned {
+							releaseKey := winOwnedRawcode
+							if releaseKey == 0 {
+								releaseKey = rawcode
+							}
 							if thirdKeySeen {
 								if winReplayed {
-									synthKey(rawcode, false)
+									synthKey(releaseKey, false)
 								}
 							} else if !localFlowGesture {
-								synthKey(rawcode, true)
-								synthKey(rawcode, false)
+								synthKey(releaseKey, true)
+								synthKey(releaseKey, false)
 							}
 
+							wasReplayed := winReplayed
 							winOwned = false
 							winOwnedRawcode = 0
 							winReplayed = false
 							localFlowGesture = false
 							thirdKeySeen = false
+							if wasReplayed {
+								ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+								return ret
+							}
 							return 1
 						}
 					}
@@ -1344,6 +1361,7 @@ func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyE
 			fmt.Println("Error installing keyboard hook:", err)
 			return
 		}
+		fmt.Println("[Keyboard] Global hotkey hook installed")
 
 		var msg struct {
 			hwnd    uintptr
@@ -1456,14 +1474,48 @@ func isOtherHotkeyDown(pressed map[uint16]bool, rawcode uint16, key1Rawcode uint
 	return false
 }
 
-var procKeybdEvent = user32.NewProc("keybd_event")
+var (
+	procSendInput     = user32.NewProc("SendInput")
+	procMapVirtualKey = user32.NewProc("MapVirtualKeyW")
+)
+
+type keyboardInput struct {
+	wVk         uint16
+	wScan       uint16
+	dwFlags     uint32
+	time        uint32
+	dwExtraInfo uintptr
+}
+
+type sendInputStruct struct {
+	inputType uint32
+	_         uint32
+	ki        keyboardInput
+	_         [8]byte // pad union size to match MOUSEINPUT on amd64
+}
+
+func isExtendedKey(rawcode uint16) bool {
+	return rawcode == vkLWin || rawcode == vkRWin || rawcode == vkRControl
+}
 
 func synthKey(rawcode uint16, down bool) {
-	flags := uintptr(0)
-	if !down {
-		flags = keyeventfKeyup
+	scan, _, _ := procMapVirtualKey.Call(uintptr(rawcode), mapVKVKToVSC)
+	flags := uint32(0)
+	if isExtendedKey(rawcode) {
+		flags |= keyeventfExtendedKey
 	}
-	procKeybdEvent.Call(uintptr(rawcode), 0, flags, 0)
+	if !down {
+		flags |= keyeventfKeyup
+	}
+	inp := sendInputStruct{
+		inputType: inputKeyboard,
+		ki: keyboardInput{
+			wVk:     rawcode,
+			wScan:   uint16(scan),
+			dwFlags: flags,
+		},
+	}
+	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
 }
 
 func (a *App) setShortcutKeysDown(down bool) {
@@ -1669,6 +1721,28 @@ func (a *App) ensureActiveModel() {
 		return
 	}
 
+	if IsIndicTranscribeActive(activeModel) {
+		indicDir := ResolveIndicTranscribeModelDir(cfg, activeModel)
+		if a.loadedModelPath == activeModel && a.loadedEngine == cfg.ProcessingEngine && a.loadedGPU == cfg.SelectedGPU {
+			return
+		}
+		if a.whisperCtx != nil {
+			C.whisper_free(a.whisperCtx)
+			a.whisperCtx = nil
+		}
+		FreeConformerSessions()
+		FreeParakeetSessions()
+		if err := LoadIndicTranscribeSessions(indicDir, activeModel); err != nil {
+			fmt.Printf("[IndicTranscribe] Error loading model %s: %v\n", activeModel, err)
+			a.loadedModelPath = ""
+		} else {
+			a.loadedModelPath = activeModel
+			a.loadedEngine = cfg.ProcessingEngine
+			a.loadedGPU = cfg.SelectedGPU
+		}
+		return
+	}
+
 	if IsParakeetActive(activeModel) {
 		parakeetDir := ResolveParakeetModelDir(cfg, activeModel)
 		if a.loadedModelPath == activeModel && a.loadedEngine == cfg.ProcessingEngine && a.loadedGPU == cfg.SelectedGPU {
@@ -1679,6 +1753,7 @@ func (a *App) ensureActiveModel() {
 			a.whisperCtx = nil
 		}
 		FreeConformerSessions()
+		FreeIndicTranscribeSessions()
 		if err := LoadParakeetSessions(parakeetDir, activeModel); err != nil {
 			fmt.Printf("[Parakeet] Error loading model %s: %v\n", activeModel, err)
 			a.loadedModelPath = ""
@@ -1727,6 +1802,7 @@ func (a *App) ensureActiveModel() {
 
 	FreeConformerSessions()
 	FreeParakeetSessions()
+	FreeIndicTranscribeSessions()
 	a.ensureWhisperLoaded(cfg, activeModel)
 }
 
@@ -2804,6 +2880,20 @@ func (a *App) transcribeChunk(chunk []float32) string {
 		text, err := a.transcribeAudioWithGemma(whisperBuf)
 		if err != nil {
 			fmt.Println("Background Gemma chunk transcription failed:", err)
+			return ""
+		}
+		return text
+	}
+
+	if IsIndicTranscribeActive(cfg.ActiveModel) {
+		indicDir := ResolveIndicTranscribeModelDir(cfg, cfg.ActiveModel)
+		if err := LoadIndicTranscribeSessions(indicDir, cfg.ActiveModel); err != nil {
+			fmt.Printf("[IndicTranscribe] Load error: %v\n", err)
+			return ""
+		}
+		text, err := TranscribeIndicTranscribe(whisperBuf, cfg)
+		if err != nil {
+			fmt.Println("[IndicTranscribe] Chunk transcription failed:", err)
 			return ""
 		}
 		return text
