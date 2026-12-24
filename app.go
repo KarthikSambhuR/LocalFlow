@@ -24,7 +24,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,12 +58,6 @@ const (
 
 	whKeyboardLL = 13
 )
-
-type keyEvent struct {
-	rawcode uint16
-	down    bool
-	cancel  bool
-}
 
 type keyboardShortcutConfig struct {
 	key1Rawcode uint16
@@ -103,8 +96,6 @@ type App struct {
 	audioBuffer             []float32
 	mutex                   sync.Mutex
 	whisperMutex            sync.Mutex
-	keyStateMutex           sync.RWMutex
-	shortcutKeysDown        bool
 	isMicReady              bool
 	loadedModelPath         string
 	loadedEngine            string
@@ -728,16 +719,9 @@ func (a *App) shutdown(ctx context.Context) {
 
 func (a *App) listenToKeyboard() {
 	var (
-		isRecording       = false
-		isProcessing      = false
-		lCtrlPressed      = false
-		lWinPressed       = false
-		lShiftPressed     = false
-		lF23Pressed       = false
-		copilotKeyPressed = false
-		lastKey1Down      time.Time
-		lastKey2Down      time.Time
-		acceptingUntil    time.Time
+		isRecording    = false
+		isProcessing   = false
+		acceptingUntil time.Time
 	)
 	var modelEnsureInProgress atomic.Bool
 
@@ -842,9 +826,6 @@ func (a *App) listenToKeyboard() {
 		initCaptureDevice(activeMicName)
 	}
 
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
 	const keyReleaseDebounce = 120 * time.Millisecond
 	const trailingAudioWindow = 400 * time.Millisecond
 	var releaseTimer *time.Timer
@@ -932,39 +913,9 @@ func (a *App) listenToKeyboard() {
 		}
 	}()
 
-	evChan := startSuppressingKeyboardHook(func() (uint16, uint16) {
-		// Low-level keyboard hooks are subject to a Windows timeout. Read an
-		// immutable in-memory snapshot here; never touch the config file.
-		cfg := getCachedKeyboardShortcutConfig()
-		if cfg.capture {
-			return 0, 0
-		}
-		return cfg.key1Rawcode, cfg.key2Rawcode
-	})
-
+	evChan := startKeyboardHook()
 	for {
 		select {
-		case <-ticker.C:
-			// Clear stale unsuppressed modifier state (e.g. if a key-up was missed in an elevated window).
-			// Skip while actively recording and require an idle grace period so GetAsyncKeyState never
-			// races with a fresh key-down or interrupts a live dictation.
-			const staleKeyIdleGrace = 1500 * time.Millisecond
-			a.mutex.Lock()
-			recordingTick := isRecording
-			a.mutex.Unlock()
-			shortcutTick := getCachedKeyboardShortcutConfig()
-			if !recordingTick && shortcutTick.key1Rawcode != 255 {
-				if lCtrlPressed && !isWinRawcode(shortcutTick.key1Rawcode) && time.Since(lastKey1Down) >= staleKeyIdleGrace && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key1Rawcode) {
-					fmt.Printf("[Keyboard] Cleared stale key1 state (rawcode=%d)\n", shortcutTick.key1Rawcode)
-					lCtrlPressed = false
-				}
-				if lWinPressed && !isWinRawcode(shortcutTick.key2Rawcode) && time.Since(lastKey2Down) >= staleKeyIdleGrace && !isUnsuppressedHotkeyKeyPhysicallyDown(shortcutTick.key2Rawcode) {
-					fmt.Printf("[Keyboard] Cleared stale key2 state (rawcode=%d)\n", shortcutTick.key2Rawcode)
-					lWinPressed = false
-				}
-				a.setShortcutKeysDown(lCtrlPressed || lWinPressed)
-			}
-
 		case nextCfg := <-configCh:
 			cfg = nextCfg
 			if cfg.PillStyle != activePillStyle {
@@ -1033,13 +984,6 @@ func (a *App) listenToKeyboard() {
 					}
 				}
 
-				lCtrlPressed = false
-				lWinPressed = false
-				lShiftPressed = false
-				lF23Pressed = false
-				copilotKeyPressed = false
-				a.setShortcutKeysDown(false)
-
 				if wasRecording {
 					runtime.EventsEmit(a.ctx, "recording-done")
 					a.scheduleOverlayHide(1800 * time.Millisecond)
@@ -1047,92 +991,7 @@ func (a *App) listenToKeyboard() {
 				continue
 			}
 
-			shortcut := getCachedKeyboardShortcutConfig()
-			currentKey1Rawcode := shortcut.key1Rawcode
-			currentKey2Rawcode := shortcut.key2Rawcode
-			currentKeybindCaptureActive := shortcut.capture
-			if currentKeybindCaptureActive {
-				cancelReleaseTimer()
-				lCtrlPressed = false
-				lWinPressed = false
-				lShiftPressed = false
-				lF23Pressed = false
-				copilotKeyPressed = false
-				a.setShortcutKeysDown(false)
-				continue
-			}
-
-			var shouldBeRecording bool
-			if currentKey1Rawcode == 255 {
-				winPressed := ev.rawcode == vkLWin || ev.rawcode == vkRWin
-				shiftPressed := ev.rawcode == 160
-				f23Pressed := ev.rawcode == 134
-				directCopilotKey := ev.rawcode == vkLaunchApp1 || ev.rawcode == vkLaunchApp2
-
-				if ev.down {
-					if winPressed {
-						lWinPressed = true
-					}
-					if shiftPressed {
-						lShiftPressed = true
-					}
-					if f23Pressed {
-						lF23Pressed = true
-					}
-					if directCopilotKey {
-						copilotKeyPressed = true
-					}
-				} else {
-					if winPressed {
-						lWinPressed = false
-					}
-					if shiftPressed {
-						lShiftPressed = false
-					}
-					if f23Pressed {
-						lF23Pressed = false
-					}
-					if directCopilotKey {
-						copilotKeyPressed = false
-					}
-				}
-
-				a.setShortcutKeysDown(lWinPressed || lShiftPressed || lF23Pressed || copilotKeyPressed)
-				shouldBeRecording = (lWinPressed && lShiftPressed && lF23Pressed) || copilotKeyPressed
-			} else {
-				const staleKeyVerifyAfter = 150 * time.Millisecond
-				if isSameHotkeyKey(ev.rawcode, currentKey1Rawcode) {
-					if ev.down {
-						lCtrlPressed = true
-						lastKey1Down = time.Now()
-					} else {
-						lCtrlPressed = false
-					}
-				} else if isSameHotkeyKey(ev.rawcode, currentKey2Rawcode) {
-					if ev.down {
-						lWinPressed = true
-						lastKey2Down = time.Now()
-					} else {
-						lWinPressed = false
-					}
-				}
-
-				// Guard against missed key-up events (e.g. elevated windows or UAC) for unsuppressed keys,
-				// but only after a short grace period so we never race Windows committing a fresh key-down
-				// to GetAsyncKeyState.
-				if lCtrlPressed && !isWinRawcode(currentKey1Rawcode) && time.Since(lastKey1Down) >= staleKeyVerifyAfter && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey1Rawcode) {
-					fmt.Printf("[Keyboard] Cleared stale key1 on event (rawcode=%d)\n", currentKey1Rawcode)
-					lCtrlPressed = false
-				}
-				if lWinPressed && !isWinRawcode(currentKey2Rawcode) && time.Since(lastKey2Down) >= staleKeyVerifyAfter && !isUnsuppressedHotkeyKeyPhysicallyDown(currentKey2Rawcode) {
-					fmt.Printf("[Keyboard] Cleared stale key2 on event (rawcode=%d)\n", currentKey2Rawcode)
-					lWinPressed = false
-				}
-
-				a.setShortcutKeysDown(lCtrlPressed || lWinPressed)
-				shouldBeRecording = lCtrlPressed && lWinPressed
-			}
-
+			shouldBeRecording := ev.active
 			a.mutex.Lock()
 			recordingNow := isRecording
 			processingNow := isProcessing
@@ -1212,196 +1071,6 @@ func (a *App) listenToKeyboard() {
 	} // close for
 } // close func
 
-func startSuppressingKeyboardHook(getHotkey func() (uint16, uint16)) <-chan keyEvent {
-	events := make(chan keyEvent, 1024)
-	pressed := make(map[uint16]bool)
-	var winDown bool
-	var winOwned bool
-	var winOwnedRawcode uint16
-	var winReplayed bool
-	var localFlowGesture bool
-	var thirdKeySeen bool
-
-	procCallNextHookEx := user32.NewProc("CallNextHookEx")
-	procSetWindowsHookExW := user32.NewProc("SetWindowsHookExW")
-	procGetMessageW := user32.NewProc("GetMessageW")
-
-	hookProc := syscall.NewCallback(func(nCode int, wParam uintptr, lParam uintptr) uintptr {
-		if nCode >= 0 {
-			info := (*kbdLLHookStruct)(unsafe.Pointer(lParam))
-			if info.flags&llkhfInjected != 0 {
-				ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
-				return ret
-			}
-
-			rawcode := normalizeRawcode(info.vkCode)
-			isDown := wParam == wmKeyDown || wParam == wmSysKeyDown
-			isUp := wParam == wmKeyUp || wParam == wmSysKeyUp
-
-			if isDown || isUp {
-				key1Rawcode, key2Rawcode := getHotkey()
-				isCopilot := key1Rawcode == 255
-
-				var hotkeyUsesThisWin bool
-				var isHotkeyKey bool
-				var otherHotkeyDown bool
-
-				if isCopilot {
-					hotkeyUsesThisWin = isWinRawcode(rawcode)
-					isHotkeyKey = isWinRawcode(rawcode) || rawcode == 160 || rawcode == 134 || rawcode == vkLaunchApp1 || rawcode == vkLaunchApp2
-					if isWinRawcode(rawcode) {
-						otherHotkeyDown = pressed[160] && pressed[134]
-					} else if rawcode == 160 {
-						otherHotkeyDown = (pressed[vkLWin] || pressed[vkRWin]) && pressed[134]
-					} else if rawcode == 134 {
-						otherHotkeyDown = (pressed[vkLWin] || pressed[vkRWin]) && pressed[160]
-					}
-				} else {
-					hotkeyUsesThisWin = isWinRawcode(rawcode) && (isSameHotkeyKey(rawcode, key1Rawcode) || isSameHotkeyKey(rawcode, key2Rawcode))
-					isHotkeyKey = isSameHotkeyKey(rawcode, key1Rawcode) || isSameHotkeyKey(rawcode, key2Rawcode)
-					otherHotkeyDown = isOtherHotkeyDown(pressed, rawcode, key1Rawcode, key2Rawcode)
-				}
-
-				if isHotkeyKey {
-					select {
-					case events <- keyEvent{rawcode: rawcode, down: isDown}:
-					default:
-						fmt.Printf("[Keyboard] Warning: dropped key event rawcode=%d down=%v\n", rawcode, isDown)
-					}
-				}
-
-				if isDown {
-					pressed[rawcode] = true
-				} else {
-					delete(pressed, rawcode)
-				}
-
-				if isDown && winDown && winOwned && isHotkeyKey && !isWinRawcode(rawcode) {
-					localFlowGesture = true
-				}
-
-				// Some keyboards report the Copilot key directly as
-				// VK_LAUNCH_APP1/2 instead of Win+Shift+F23.
-				if isCopilot && (rawcode == vkLaunchApp1 || rawcode == vkLaunchApp2) {
-					return 1
-				}
-
-				if isCopilot && isHotkeyKey && winOwned && !isWinRawcode(rawcode) {
-					if isDown {
-						localFlowGesture = true
-					}
-					return 1
-				}
-
-				if hotkeyUsesThisWin {
-					if isDown {
-						if winDown && winOwned {
-							localFlowGesture = localFlowGesture || otherHotkeyDown
-							return 1
-						}
-						winDown = true
-						winOwned = hotkeyUsesThisWin
-						winOwnedRawcode = rawcode
-						winReplayed = false
-						localFlowGesture = otherHotkeyDown
-						thirdKeySeen = false
-						if winOwned {
-							return 1
-						}
-					}
-					if isUp {
-						winDown = false
-						if winOwned {
-							releaseKey := winOwnedRawcode
-							if releaseKey == 0 {
-								releaseKey = rawcode
-							}
-							if thirdKeySeen {
-								if winReplayed {
-									synthKey(releaseKey, false)
-								}
-							} else if !localFlowGesture {
-								synthKey(releaseKey, true)
-								synthKey(releaseKey, false)
-							}
-
-							wasReplayed := winReplayed
-							winOwned = false
-							winOwnedRawcode = 0
-							winReplayed = false
-							localFlowGesture = false
-							thirdKeySeen = false
-							if wasReplayed {
-								ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
-								return ret
-							}
-							return 1
-						}
-					}
-
-					ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
-					return ret
-				}
-
-				if isWinRawcode(rawcode) {
-					if isDown {
-						winDown = true
-					}
-					if isUp {
-						winDown = false
-					}
-				}
-
-				if isDown && winDown && winOwned && !isHotkeyKey {
-					thirdKeySeen = true
-					if !winReplayed {
-						synthKey(winOwnedRawcode, true)
-						winReplayed = true
-					}
-					select {
-					case events <- keyEvent{cancel: true}:
-					default:
-					}
-				}
-			}
-		}
-
-		ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
-		return ret
-	})
-
-	go func() {
-		// WH_KEYBOARD_LL callbacks and their message pump must stay on the same
-		// Windows thread for the lifetime of the hook.
-		goruntime.LockOSThread()
-		defer goruntime.UnlockOSThread()
-
-		hook, _, err := procSetWindowsHookExW.Call(whKeyboardLL, hookProc, 0, 0)
-		if hook == 0 {
-			fmt.Println("Error installing keyboard hook:", err)
-			return
-		}
-		fmt.Println("[Keyboard] Global hotkey hook installed")
-
-		var msg struct {
-			hwnd    uintptr
-			message uint32
-			wParam  uintptr
-			lParam  uintptr
-			time    uint32
-			pt      struct{ x, y int32 }
-		}
-		for {
-			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-			if int32(ret) <= 0 {
-				return
-			}
-		}
-	}()
-
-	return events
-}
-
 func normalizeRawcode(vkCode uint32) uint16 {
 	switch vkCode {
 	case 0x11:
@@ -1430,20 +1099,6 @@ func isVirtualKeyDown(vk uint16) bool {
 	return (uint16(ret) & 0x8000) != 0
 }
 
-// isUnsuppressedHotkeyKeyPhysicallyDown checks Windows's async key state for
-// hotkey keys that are NOT suppressed by startSuppressingKeyboardHook (such as
-// Ctrl). Suppressed Win keys are excluded because GetAsyncKeyState never sees
-// them as down.
-func isUnsuppressedHotkeyKeyPhysicallyDown(configured uint16) bool {
-	if isWinRawcode(configured) {
-		return false
-	}
-	if isCtrlRawcode(configured) {
-		return isVirtualKeyDown(vkLControl) || isVirtualKeyDown(vkRControl)
-	}
-	return isVirtualKeyDown(configured)
-}
-
 func isSameHotkeyKey(rawcode uint16, configured uint16) bool {
 	if isCtrlRawcode(rawcode) && isCtrlRawcode(configured) {
 		return true
@@ -1452,46 +1107,6 @@ func isSameHotkeyKey(rawcode uint16, configured uint16) bool {
 		return true
 	}
 	return rawcode == configured
-}
-
-func isConfiguredHotkeyKeyPressed(pressed map[uint16]bool, configured uint16) bool {
-	if isCtrlRawcode(configured) {
-		return pressed[vkLControl] || pressed[vkRControl]
-	}
-	if isWinRawcode(configured) {
-		return pressed[vkLWin] || pressed[vkRWin]
-	}
-	return pressed[configured]
-}
-
-func isOtherHotkeyDown(pressed map[uint16]bool, rawcode uint16, key1Rawcode uint16, key2Rawcode uint16) bool {
-	if key1Rawcode == 255 {
-		if isWinRawcode(rawcode) {
-			return pressed[160] && pressed[134]
-		}
-		if rawcode == 160 {
-			return (pressed[vkLWin] || pressed[vkRWin]) && pressed[134]
-		}
-		if rawcode == 134 {
-			return (pressed[vkLWin] || pressed[vkRWin]) && pressed[160]
-		}
-		return false
-	}
-	if isSameHotkeyKey(rawcode, key1Rawcode) {
-		return isConfiguredHotkeyKeyPressed(pressed, key2Rawcode)
-	}
-	if isSameHotkeyKey(rawcode, key2Rawcode) {
-		return isConfiguredHotkeyKeyPressed(pressed, key1Rawcode)
-	}
-	if isWinRawcode(rawcode) {
-		if isWinRawcode(key1Rawcode) {
-			return isConfiguredHotkeyKeyPressed(pressed, key2Rawcode)
-		}
-		if isWinRawcode(key2Rawcode) {
-			return isConfiguredHotkeyKeyPressed(pressed, key1Rawcode)
-		}
-	}
-	return false
 }
 
 var (
@@ -1516,61 +1131,6 @@ type sendInputStruct struct {
 
 func isExtendedKey(rawcode uint16) bool {
 	return rawcode == vkLWin || rawcode == vkRWin || rawcode == vkRControl
-}
-
-func synthKey(rawcode uint16, down bool) {
-	scan, _, _ := procMapVirtualKey.Call(uintptr(rawcode), mapVKVKToVSC)
-	flags := uint32(0)
-	if isExtendedKey(rawcode) {
-		flags |= keyeventfExtendedKey
-	}
-	if !down {
-		flags |= keyeventfKeyup
-	}
-	inp := sendInputStruct{
-		inputType: inputKeyboard,
-		ki: keyboardInput{
-			wVk:     rawcode,
-			wScan:   uint16(scan),
-			dwFlags: flags,
-		},
-	}
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
-}
-
-func (a *App) setShortcutKeysDown(down bool) {
-	a.keyStateMutex.Lock()
-	a.shortcutKeysDown = down
-	a.keyStateMutex.Unlock()
-}
-
-func (a *App) waitForShortcutRelease(timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		a.keyStateMutex.RLock()
-		down := a.shortcutKeysDown
-		a.keyStateMutex.RUnlock()
-		if !down {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	fmt.Println("Timed out waiting for shortcut keys to release before paste")
-}
-
-func releasePasteModifiers() {
-	synthKey(vkLWin, false)
-	synthKey(vkRWin, false)
-	synthKey(vkLControl, false)
-	synthKey(vkRControl, false)
-}
-
-func pasteCtrlV() {
-	const vkV = 0x56
-	synthKey(vkLControl, true)
-	synthKey(vkV, true)
-	synthKey(vkV, false)
-	synthKey(vkLControl, false)
 }
 
 func (a *App) GetPillStyle() string {
@@ -2109,10 +1669,11 @@ func (a *App) transcribe() {
 		if err := clipboard.WriteAll(result); err != nil {
 			fmt.Println("Error writing transcription to clipboard:", err)
 		} else {
-			a.waitForShortcutRelease(2 * time.Second)
-			releasePasteModifiers()
-			time.Sleep(50 * time.Millisecond)
-			pasteCtrlV()
+			if !waitForPasteKeys(2 * time.Second) {
+				fmt.Println("[Keyboard] Keys held, leaving transcript on clipboard")
+			} else {
+				pasteCtrlV()
+			}
 		}
 	}
 
