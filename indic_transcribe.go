@@ -530,26 +530,45 @@ func LoadIndicTranscribeSessions(modelDir, modelName string) error {
 		return fmt.Errorf("failed to inspect Indic-Transcribe decoder: %w", err)
 	}
 
-	opts, err := ort.NewSessionOptions()
+	// CPU options with full graph optimization + memory pattern enabled.
+	// Used for:
+	//  - All INT8 models (DirectML does not natively accelerate DynamicQuantizeLinear/MatMulInteger,
+	//    causing 5x-15x CPU<->GPU PCIe ping-pong slowdowns per layer).
+	//  - Autoregressive decoder.onnx across all variants (avoids 20-30MB/token past_kv/cross_kv
+	//    PCIe round-trips and DirectML dynamic-shape command-list recompilation on every token).
+	cpuOpts, err := ort.NewSessionOptions()
 	if err != nil {
-		return fmt.Errorf("failed to create ONNX session options: %w", err)
+		return fmt.Errorf("failed to create ONNX CPU session options: %w", err)
 	}
-	defer opts.Destroy()
-	applyDefaultORTOptions(opts)
+	defer cpuOpts.Destroy()
+	applyDefaultORTOptions(cpuOpts)
+	_ = cpuOpts.SetMemPattern(true)
 
-	if cfg.ProcessingEngine == "vulkan" {
-		if err := opts.SetMemPattern(false); err != nil {
+	encOpts := cpuOpts
+	var gpuEncOpts *ort.SessionOptions
+	isInt8 := strings.Contains(strings.ToLower(modelName), "int8") || strings.Contains(strings.ToLower(encPath), "int8")
+	if cfg.ProcessingEngine == "vulkan" && !isInt8 {
+		gpuEncOpts, err = ort.NewSessionOptions()
+		if err != nil {
+			return fmt.Errorf("failed to create ONNX GPU session options: %w", err)
+		}
+		defer gpuEncOpts.Destroy()
+		applyDefaultORTOptions(gpuEncOpts)
+		if err := gpuEncOpts.SetMemPattern(false); err != nil {
 			return err
 		}
 		gpuIndex := resolveDirectMLDeviceIndex(cfg.SelectedGPU)
-		if errDML := opts.AppendExecutionProviderDirectML(gpuIndex); errDML != nil {
+		if errDML := gpuEncOpts.AppendExecutionProviderDirectML(gpuIndex); errDML != nil {
 			fmt.Printf("[IndicTranscribe] Warning: Failed to enable DirectML on DXGI GPU %d (falling back to CPU): %v\n", gpuIndex, errDML)
 		} else {
-			fmt.Printf("[IndicTranscribe] Enabled ONNX GPU acceleration (DirectML) on DXGI GPU %d\n", gpuIndex)
+			fmt.Printf("[IndicTranscribe] Enabled hybrid ONNX acceleration: DirectML GPU %d for encoder, CPU for autoregressive decoder\n", gpuIndex)
+			encOpts = gpuEncOpts
 		}
+	} else if isInt8 {
+		fmt.Printf("[IndicTranscribe] Using optimized CPU EP (AVX2/VNNI) for INT8 model %s (avoids DirectML INT8 ping-pong)\n", modelName)
 	}
 
-	encSess, err := ort.NewDynamicAdvancedSession(encPath, indicIONames(encIns), indicIONames(encOuts), opts)
+	encSess, err := ort.NewDynamicAdvancedSession(encPath, indicIONames(encIns), indicIONames(encOuts), encOpts)
 	if err != nil {
 		return fmt.Errorf("failed to load Indic-Transcribe encoder: %w", err)
 	}
@@ -563,14 +582,14 @@ func LoadIndicTranscribeSessions(modelDir, modelName string) error {
 			encSess.Destroy()
 			return fmt.Errorf("failed to inspect Indic-Transcribe cross_kv: %w", err)
 		}
-		crossSess, err = ort.NewDynamicAdvancedSession(crossPath, indicIONames(crossIns), indicIONames(crossOuts), opts)
+		crossSess, err = ort.NewDynamicAdvancedSession(crossPath, indicIONames(crossIns), indicIONames(crossOuts), encOpts)
 		if err != nil {
 			encSess.Destroy()
 			return fmt.Errorf("failed to load Indic-Transcribe cross_kv: %w", err)
 		}
 	}
 
-	decSess, err := ort.NewDynamicAdvancedSession(decPath, indicIONames(decIns), indicIONames(decOuts), opts)
+	decSess, err := ort.NewDynamicAdvancedSession(decPath, indicIONames(decIns), indicIONames(decOuts), cpuOpts)
 	if err != nil {
 		encSess.Destroy()
 		if crossSess != nil {
@@ -690,22 +709,31 @@ func TranscribeIndicTranscribe(samples []float32, cfg Config) (string, error) {
 	}
 
 	const maxChunkSamples = 30 * 16000
-	var parts []string
+	const overlapSamples = 16000 // 1.0s overlap for seamless boundary stitching
+	combined := ""
 	for start := 0; start < len(samples); {
-		end := start + speechChunkLength(samples[start:], maxChunkSamples)
+		chunkLen := speechChunkLength(samples[start:], maxChunkSamples)
+		end := start + chunkLen
 		if end-start < 320 {
 			break
 		}
 		txt, err := transcribeIndicSegmentLocked(samples[start:end], cfg)
-		start = end
 		if err != nil {
 			return "", err
 		}
 		if txt != "" {
-			parts = append(parts, txt)
+			combined = stitchTranscriptOverlap(combined, txt)
+		}
+		if end >= len(samples) {
+			break
+		}
+		if chunkLen > overlapSamples*2 {
+			start = end - overlapSamples
+		} else {
+			start = end
 		}
 	}
-	return strings.TrimSpace(strings.Join(parts, " ")), nil
+	return strings.TrimSpace(combined), nil
 }
 
 func transcribeIndicSegmentLocked(pcm []float32, cfg Config) (string, error) {

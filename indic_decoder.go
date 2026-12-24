@@ -11,9 +11,12 @@ import (
 // The three published ONNX interfaces share a tokenizer, but their caches
 // and token layouts are incompatible. Keep all tensor ownership per segment.
 type indicDecoderState struct {
-	encoder  map[string]ort.Value
-	cache    map[string]ort.Value
-	consumed int
+	encoder   map[string]ort.Value
+	cache     map[string]ort.Value
+	inputs    []ort.Value
+	outputs   []ort.Value
+	scoresBuf []float32
+	consumed  int
 }
 
 func indicLoopLength(ids []int) int {
@@ -35,7 +38,17 @@ func destroyIndicValues(values map[string]ort.Value) {
 }
 
 func (s *indicDecoderState) step(ids []int64) ([]float32, error) {
-	inputs := make([]ort.Value, len(indicDecIns))
+	if len(s.inputs) != len(indicDecIns) {
+		s.inputs = make([]ort.Value, len(indicDecIns))
+	}
+	if len(s.outputs) != len(indicDecOuts) {
+		s.outputs = make([]ort.Value, len(indicDecOuts))
+	}
+	inputs := s.inputs
+	outputs := s.outputs
+	for i := range outputs {
+		outputs[i] = nil
+	}
 	var token ort.Value
 	defer func() {
 		if token != nil {
@@ -82,11 +95,11 @@ func (s *indicDecoderState) step(ids []int64) ([]float32, error) {
 		}
 	}
 
-	outputs := make([]ort.Value, len(indicDecOuts))
 	defer func() {
-		for _, v := range outputs {
+		for i, v := range outputs {
 			if v != nil {
 				v.Destroy()
+				outputs[i] = nil
 			}
 		}
 	}()
@@ -106,7 +119,12 @@ func (s *indicDecoderState) step(ids []int64) ([]float32, error) {
 			if width <= 0 || len(data) < width || len(data)%width != 0 {
 				return nil, fmt.Errorf("Indic vocabulary/logits mismatch: %d/%d", width, len(data))
 			}
-			scores = append([]float32(nil), data[len(data)-width:]...)
+			if cap(s.scoresBuf) < width {
+				s.scoresBuf = make([]float32, width)
+			}
+			s.scoresBuf = s.scoresBuf[:width]
+			copy(s.scoresBuf, data[len(data)-width:])
+			scores = s.scoresBuf
 			continue
 		}
 		if name == "present_kv" {

@@ -397,10 +397,13 @@ func initOrReuseSessionsLocked(cfg Config) error {
 	defer options.Destroy()
 	applyDefaultORTOptions(options)
 
-	// Try to enable DirectML for GPU acceleration using DXGI adapter index
+	// Try to enable DirectML for FP32 GPU acceleration; keep INT8 models on CPU EP
+	// because DirectML does not natively accelerate DynamicQuantizeLinear/MatMulInteger
+	// and causes severe CPU<->GPU PCIe ping-pong slowdowns.
 	gpuIndex := 0
 	gpuEnabled := false
-	if cfg.ProcessingEngine == "vulkan" {
+	isInt8Conformer := strings.Contains(strings.ToLower(activeModel), "int8")
+	if cfg.ProcessingEngine == "vulkan" && !isInt8Conformer {
 		gpuIndex = resolveDirectMLDeviceIndex(cfg.SelectedGPU)
 
 		errDML := options.AppendExecutionProviderDirectML(gpuIndex)
@@ -413,7 +416,8 @@ func initOrReuseSessionsLocked(cfg Config) error {
 	}
 
 	if !gpuEnabled {
-		fmt.Printf("Info: Running %s on CPU\n", filepath.Base(modelPath))
+		_ = options.SetMemPattern(true)
+		fmt.Printf("Info: Running %s on optimized CPU EP\n", filepath.Base(modelPath))
 	}
 
 	session, err := ort.NewDynamicAdvancedSession(

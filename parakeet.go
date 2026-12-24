@@ -291,13 +291,17 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 	defer encOpts.Destroy()
 	applyDefaultORTOptions(encOpts)
 
-	if cfg.ProcessingEngine == "vulkan" {
+	isInt8Enc := strings.Contains(strings.ToLower(encFile), "int8")
+	if cfg.ProcessingEngine == "vulkan" && !isInt8Enc {
 		gpuIndex := resolveDirectMLDeviceIndex(cfg.SelectedGPU)
 		if errDML := encOpts.AppendExecutionProviderDirectML(gpuIndex); errDML != nil {
 			fmt.Printf("[Parakeet] Warning: Failed to enable DirectML on DXGI GPU %d (falling back to CPU): %v\n", gpuIndex, errDML)
 		} else {
 			fmt.Printf("[Parakeet] Enabled ONNX GPU acceleration (DirectML) on DXGI GPU %d for encoder (CPU for decoder_joint)\n", gpuIndex)
 		}
+	} else if isInt8Enc {
+		_ = encOpts.SetMemPattern(true)
+		fmt.Printf("[Parakeet] Using optimized CPU EP (AVX2/VNNI) for INT8 encoder %s\n", encFile)
 	}
 
 	preInNames, preOutNames := ioNames(preIns), ioNames(preOuts)
