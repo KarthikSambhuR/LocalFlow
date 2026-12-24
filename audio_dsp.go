@@ -48,16 +48,21 @@ func preprocessAudioForASR(samples []float32, cfg Config) []float32 {
 		return nil
 	}
 
-	// 3. RMS Loudness Normalization (-20 dBFS => RMS ~0.10) + Soft-Knee Limiter
-	// Unlike peak-only gain, a single keyboard click no longer prevents quiet speech from being amplified.
-	targetRMS := float32(0.10)
+	// 3. Peak-Safe RMS Loudness Normalization (-20 dBFS => RMS ~0.09)
+	// Boosts quiet mics cleanly while capping gain by the waveform peak so speech
+	// transients are NEVER brickwalled or distorted into the limiter.
+	targetRMS := float32(0.09)
 	maxGain := float32(6.0)
 	if cfg.InputBoostEnabled && cfg.InputBoostGain > 1.0 {
-		targetRMS = float32(0.10) * float32(math.Min(float64(cfg.InputBoostGain), 2.5))
-		if targetRMS > 0.22 {
-			targetRMS = 0.22
+		targetRMS = float32(0.11)
+		maxGain = float32(math.Min(float64(cfg.InputBoostGain), 10.0))
+	}
+
+	var peak float32
+	for _, x := range trimmed {
+		if ax := float32(math.Abs(float64(x))); ax > peak {
+			peak = ax
 		}
-		maxGain = float32(math.Max(6.0, float64(cfg.InputBoostGain)*3.0))
 	}
 
 	gain := float32(1.0)
@@ -67,17 +72,14 @@ func preprocessAudioForASR(samples []float32, cfg Config) []float32 {
 			gain = maxGain
 		}
 	}
+	// Peak-safe ceiling: never let peaks exceed 0.95 (prevents clipping/distortion).
+	if peak > 1e-4 && peak*gain > 0.95 {
+		gain = 0.95 / peak
+	}
 
 	if gain > 1.02 {
 		for i, x := range trimmed {
-			v := x * gain
-			// Soft-knee saturation above 0.88 prevents harsh digital clipping harmonics
-			if v > 0.88 {
-				v = 0.88 + 0.12*float32(math.Tanh(float64((v-0.88)/0.12)))
-			} else if v < -0.88 {
-				v = -0.88 + 0.12*float32(math.Tanh(float64((v+0.88)/0.12)))
-			}
-			trimmed[i] = v
+			trimmed[i] = x * gain
 		}
 	}
 

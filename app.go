@@ -2742,21 +2742,23 @@ func (a *App) transcribeChunk(chunk []float32) string {
 			wParams.audio_ctx = C.int(ctxFrames)
 		}
 	}
-	langC := C.CString(whisperLanguageCode(cfg.ActiveModel))
-	wParams.language = langC
-
-	var initialPromptC *C.char
-	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled {
-		if promptStr := BuildWhisperProsePrompt(screenCtx.PrecedingText, hotwords, 12); promptStr != "" {
-			initialPromptC = C.CString(promptStr)
-			wParams.initial_prompt = initialPromptC
-		}
+	var langC *C.char
+	if strings.HasSuffix(cfg.ActiveModel, ".en.bin") {
+		wParams.language = nil
+	} else {
+		langC = C.CString(whisperLanguageCode(cfg.ActiveModel))
+		wParams.language = langC
 	}
+	// Do not pass raw screen/clipboard/OCR dumps into Whisper's initial_prompt:
+	// comma-separated lists in initial_prompt cause small.en beam search to
+	// collapse into a single "," or "-" token and stop early. Downstream phonetic
+	// dictionary, self-learning, and LLM refinement handle vocabulary cleanly.
+	wParams.initial_prompt = nil
+
 	if code := C.whisper_full(a.whisperCtx, wParams, (*C.float)(unsafe.Pointer(&whisperBuf[0])), C.int(len(whisperBuf))); code != 0 {
 		fmt.Println("Background Whisper chunk transcription failed with code:", int(code))
-		C.free(unsafe.Pointer(langC))
-		if initialPromptC != nil {
-			C.free(unsafe.Pointer(initialPromptC))
+		if langC != nil {
+			C.free(unsafe.Pointer(langC))
 		}
 		return ""
 	}
@@ -2788,9 +2790,8 @@ func (a *App) transcribeChunk(chunk []float32) string {
 		}
 		resultBuilder.WriteString(segText)
 	}
-	C.free(unsafe.Pointer(langC))
-	if initialPromptC != nil {
-		C.free(unsafe.Pointer(initialPromptC))
+	if langC != nil {
+		C.free(unsafe.Pointer(langC))
 	}
 	return cleanSoundTags(resultBuilder.String())
 }
