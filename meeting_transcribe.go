@@ -270,7 +270,12 @@ func transcribeWhisperWithModel(cfg Config, modelName string, samples []float32,
 	meetingWhisperMutex.Lock()
 	defer meetingWhisperMutex.Unlock()
 
-	wParams := C.whisper_full_default_params(C.WHISPER_SAMPLING_GREEDY)
+	wParams := C.whisper_full_default_params(C.WHISPER_SAMPLING_BEAM_SEARCH)
+	wParams.beam_search.beam_size = C.int(3)
+	wParams.temperature = C.float(0.0)
+	wParams.temperature_inc = C.float(0.2)
+	wParams.entropy_thold = C.float(2.4)
+	wParams.logprob_thold = C.float(-1.0)
 	wParams.n_threads = C.int(optimalInferenceThreads())
 	wParams.translate = C.bool(false)
 	wParams.no_timestamps = C.bool(true)

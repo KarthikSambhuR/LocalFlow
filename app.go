@@ -120,6 +120,7 @@ type App struct {
 	routingDecided          bool
 	useConformer            bool
 	activeAppCtx            AppContextInfo
+	activeScreenCtx         ScreenContext
 	duckMutex               sync.Mutex
 	duckActive              bool
 	duckGen                 uint64
@@ -1076,16 +1077,20 @@ func (a *App) listenToKeyboard() {
 				a.routingDecided = false
 				a.useConformer = false
 				a.activeAppCtx = AppContextInfo{}
+				a.activeScreenCtx = ScreenContext{}
 				a.streamingActive = true
 				a.overlayGen.Add(1)
 				a.mutex.Unlock()
 
-				// Detect foreground app context asynchronously so it never delays overlay show or mic start.
+				// Detect foreground app context + UIA screen/cursor context asynchronously
+				// while the user speaks so it adds 0 ms to overlay show or mic start.
 				go func(gen uint64) {
 					detected := DetectActiveAppContext()
+					screen := CaptureActiveScreenContext()
 					a.mutex.Lock()
 					if a.overlayGen.Load() == gen {
 						a.activeAppCtx = detected
+						a.activeScreenCtx = screen
 					}
 					a.mutex.Unlock()
 				}(a.overlayGen.Load())
@@ -1652,7 +1657,10 @@ func (a *App) transcribe() {
 		interims = append(interims, tailText)
 	}
 
-	result = strings.Join(interims, " ")
+	result = ""
+	for _, seg := range interims {
+		result = stitchTranscriptOverlap(result, seg)
+	}
 
 	transcribeTimeUs := time.Since(transcribeStart).Microseconds()
 
@@ -1663,16 +1671,23 @@ func (a *App) transcribe() {
 		result == "[silence]" ||
 		result == "(silence)"
 
-	// rawResult holds the unmodified Whisper output; result may be overwritten by LLM.
+	// rawResult holds the unmodified ASR output; result is enhanced by non-LLM pipeline & optional LLM.
 	rawResult := result
 
 	a.mutex.Lock()
 	activeAppCtx := a.activeAppCtx
+	activeScreenCtx := a.activeScreenCtx
 	a.mutex.Unlock()
-	effectiveDict, appContextHint := refinementContext(cfg, activeAppCtx, result, dictWords)
+	combinedDict := MergeDictionaryWords(dictWords, activeScreenCtx.ScreenTerms)
+	effectiveDict, appContextHint := refinementContext(cfg, activeAppCtx, result, combinedDict)
 	var llmTimeUs int64
-	if !isBlank && cfg.PhoneticDictEnabled {
-		result = ApplyPhoneticDictionary(result, dictWords)
+	if !isBlank {
+		// Non-LLM deterministic accuracy pipeline (<1ms): disfluencies, stutters,
+		// voice commands, ITN (numbers/currencies/times/emails/dev flags), and homophones.
+		result = ApplyNonLLMPostProcess(result, activeAppCtx.Category)
+		if cfg.PhoneticDictEnabled {
+			result = ApplyPhoneticDictionary(result, combinedDict)
+		}
 	}
 	if !isBlank && cfg.LLMEnabled {
 		runtime.EventsEmit(a.ctx, "recording-state", "refining")
@@ -1686,7 +1701,7 @@ func (a *App) transcribe() {
 			} else {
 				result = refined
 				if cfg.PhoneticDictEnabled {
-					result = ApplyExactDictionaryPolish(result, dictWords)
+					result = ApplyExactDictionaryPolish(result, combinedDict)
 				}
 			}
 		}
@@ -1694,6 +1709,12 @@ func (a *App) transcribe() {
 	}
 	if isBlank {
 		fmt.Println("Blank transcription; samples:", len(cacheCopy), "duration_ms:", durationMs, "whisper_failed:", whisperFailed)
+	}
+
+	// Cursor-aware smart spacing, mid-sentence casing, and seam deduplication right before paste.
+	pasteText := result
+	if !isBlank && !whisperFailed {
+		pasteText = ApplySmartInsertion(result, activeScreenCtx, combinedDict)
 	}
 
 	go func(buf []float32, ts time.Time, durMs int64, raw string, text string, totalTimeUs int64) {
@@ -1706,7 +1727,7 @@ func (a *App) transcribe() {
 	}(cacheCopy, recordedAt, durationMs, rawResult, result, transcribeTimeUs+llmTimeUs)
 
 	if !isBlank && !whisperFailed {
-		if err := clipboard.WriteAll(result); err != nil {
+		if err := clipboard.WriteAll(pasteText); err != nil {
 			fmt.Println("Error writing transcription to clipboard:", err)
 		} else {
 			if !waitForPasteKeys(2 * time.Second) {
@@ -2499,11 +2520,18 @@ func (a *App) backgroundTranscriptionLoop() {
 				}
 
 				if splitPoint != -1 {
+					// Keep 1.0s (16,000 samples) overlap with the next chunk so words at the
+					// boundary are never clipped; stitchTranscriptOverlap merges the seam cleanly.
+					const chunkOverlap = 16000
+					advance := splitPoint
+					if splitPoint > chunkOverlap*2 {
+						advance = splitPoint - chunkOverlap
+					}
 					a.mutex.Lock()
 					if a.transcribedSamplesCount+splitPoint <= len(a.audioBuffer) {
 						chunk := make([]float32, splitPoint)
 						copy(chunk, a.audioBuffer[a.transcribedSamplesCount:a.transcribedSamplesCount+splitPoint])
-						a.transcribedSamplesCount += splitPoint
+						a.transcribedSamplesCount += advance
 						a.mutex.Unlock()
 
 						// Run transcription on this chunk
@@ -2556,7 +2584,23 @@ func (a *App) backgroundTranscriptionLoop() {
 func (a *App) transcribeChunk(chunk []float32) string {
 	cfg := loadConfig()
 
-	whisperBuf := dictationGain(chunk, cfg)
+	// Studio audio front-end: DC offset + 80Hz HPF + adaptive VAD trim + RMS/soft-knee normalization.
+	// Returns nil on pure silence/noise, preventing ASR hallucinations before inference even runs.
+	whisperBuf := preprocessAudioForASR(chunk, cfg)
+	if len(whisperBuf) == 0 {
+		return ""
+	}
+
+	// Build unified hotword biasing list from personal dictionary + app context + UIA screen terms.
+	a.mutex.Lock()
+	activeCtx := a.activeAppCtx
+	screenCtx := a.activeScreenCtx
+	a.mutex.Unlock()
+	var hotwords []string
+	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled {
+		words, _ := GetDictionaryWords()
+		hotwords = MergeDictionaryWords(recognitionWords(cfg, activeCtx, words), screenCtx.ScreenTerms)
+	}
 
 	isGemmaAudioSTT := isGemmaAudioSTTModel(cfg.ActiveModel)
 	if isGemmaAudioSTT {
@@ -2588,7 +2632,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 			fmt.Printf("[Parakeet] Load error: %v\n", err)
 			return ""
 		}
-		text, err := TranscribeParakeet(whisperBuf)
+		text, err := TranscribeParakeetWithHotwords(whisperBuf, hotwords)
 		if err != nil {
 			fmt.Println("[Parakeet] Chunk transcription failed:", err)
 			return ""
@@ -2602,7 +2646,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 			fmt.Printf("[Needle Whistle] Load error: %v\n", err)
 			return ""
 		}
-		text, err := TranscribeNeedleWhistle(whisperBuf, "")
+		text, err := TranscribeNeedleWhistleWithKeywords(whisperBuf, "", hotwords)
 		if err != nil {
 			fmt.Println("[Needle Whistle] Chunk transcription failed:", err)
 			return ""
@@ -2617,7 +2661,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 		a.mutex.Unlock()
 	}
 	if isConformerActive {
-		text, err := TranscribeIndicConformer(whisperBuf)
+		text, err := transcribeIndicConformerWithHotwords(whisperBuf, cfg, hotwords)
 		if err != nil {
 			fmt.Println("Background Conformer chunk transcription failed:", err)
 			return ""
@@ -2631,7 +2675,12 @@ func (a *App) transcribeChunk(chunk []float32) string {
 		return ""
 	}
 
-	wParams := C.whisper_full_default_params(C.WHISPER_SAMPLING_GREEDY)
+	wParams := C.whisper_full_default_params(C.WHISPER_SAMPLING_BEAM_SEARCH)
+	wParams.beam_search.beam_size = C.int(3)
+	wParams.temperature = C.float(0.0)
+	wParams.temperature_inc = C.float(0.2)
+	wParams.entropy_thold = C.float(2.4)
+	wParams.logprob_thold = C.float(-1.0)
 	wParams.n_threads = C.int(optimalInferenceThreads())
 	wParams.translate = C.bool(false)
 	wParams.no_timestamps = C.bool(true)
@@ -2657,11 +2706,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 
 	var initialPromptC *C.char
 	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled {
-		a.mutex.Lock()
-		ctx := a.activeAppCtx
-		a.mutex.Unlock()
-		words, _ := GetDictionaryWords()
-		if promptStr := BuildWhisperInitialPrompt(recognitionWords(cfg, ctx, words), 20); promptStr != "" {
+		if promptStr := BuildWhisperProsePrompt(screenCtx.PrecedingText, hotwords, 20); promptStr != "" {
 			initialPromptC = C.CString(promptStr)
 			wParams.initial_prompt = initialPromptC
 		}
@@ -2676,15 +2721,37 @@ func (a *App) transcribeChunk(chunk []float32) string {
 	}
 
 	numSegments := int(C.whisper_full_n_segments(a.whisperCtx))
-	result := ""
+	var resultBuilder strings.Builder
 	for i := 0; i < numSegments; i++ {
-		result += C.GoString(C.whisper_full_get_segment_text(a.whisperCtx, C.int(i)))
+		noSpeechProb := float32(C.whisper_full_get_segment_no_speech_prob(a.whisperCtx, C.int(i)))
+		segText := strings.TrimSpace(C.GoString(C.whisper_full_get_segment_text(a.whisperCtx, C.int(i))))
+		if segText == "" {
+			continue
+		}
+		if noSpeechProb > 0.72 && isKnownHallucinationPhrase(segText) {
+			continue
+		}
+		// Compute average token probability for hallucination suppression
+		nTok := int(C.whisper_full_n_tokens(a.whisperCtx, C.int(i)))
+		if nTok > 0 && isKnownHallucinationPhrase(segText) {
+			var pSum float32
+			for j := 0; j < nTok; j++ {
+				pSum += float32(C.whisper_full_get_token_p(a.whisperCtx, C.int(i), C.int(j)))
+			}
+			if pSum/float32(nTok) < 0.35 {
+				continue
+			}
+		}
+		if resultBuilder.Len() > 0 {
+			resultBuilder.WriteByte(' ')
+		}
+		resultBuilder.WriteString(segText)
 	}
 	C.free(unsafe.Pointer(langC))
 	if initialPromptC != nil {
 		C.free(unsafe.Pointer(initialPromptC))
 	}
-	return cleanSoundTags(result)
+	return cleanSoundTags(resultBuilder.String())
 }
 
 var (

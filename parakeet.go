@@ -29,10 +29,11 @@ type parakeetConfig struct {
 }
 
 type parakeetVocab struct {
-	pieces  map[int]string
-	blankID int
-	skipIDs map[int]bool
-	size    int
+	pieces    map[int]string
+	pieceToID map[string]int
+	blankID   int
+	skipIDs   map[int]bool
+	size      int
 }
 
 var (
@@ -141,9 +142,10 @@ func loadParakeetVocab(path string) (*parakeetVocab, error) {
 	defer f.Close()
 
 	v := &parakeetVocab{
-		pieces:  make(map[int]string),
-		blankID: 8192,
-		skipIDs: make(map[int]bool),
+		pieces:    make(map[int]string),
+		pieceToID: make(map[string]int),
+		blankID:   8192,
+		skipIDs:   make(map[int]bool),
 	}
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -161,6 +163,9 @@ func loadParakeetVocab(path string) (*parakeetVocab, error) {
 			continue
 		}
 		v.pieces[id] = piece
+		if _, exists := v.pieceToID[piece]; !exists {
+			v.pieceToID[piece] = id
+		}
 		if id+1 > v.size {
 			v.size = id + 1
 		}
@@ -376,6 +381,12 @@ func FreeParakeetSessions() {
 
 // TranscribeParakeet transcribes 16kHz mono float32 audio using the loaded Parakeet ONNX model.
 func TranscribeParakeet(samples []float32) (string, error) {
+	return TranscribeParakeetWithHotwords(samples, nil)
+}
+
+// TranscribeParakeetWithHotwords transcribes 16kHz mono float32 audio with Trie-based
+// shallow-fusion hotword biasing and 1.5s overlapped chunk stitching for >30s clips.
+func TranscribeParakeetWithHotwords(samples []float32, hotwords []string) (string, error) {
 	parakeetMutex.Lock()
 	defer parakeetMutex.Unlock()
 
@@ -386,9 +397,14 @@ func TranscribeParakeet(samples []float32) (string, error) {
 		return "", nil
 	}
 
+	trie := buildParakeetHotwordTrie(hotwords, parakeetVocabData)
+
 	const maxChunkSamples = 30 * 16000
-	var parts []string
-	for start := 0; start < len(samples); start += maxChunkSamples {
+	const overlapSamples = 24000 // 1.5s overlap for clean boundary stitching
+	const strideSamples = maxChunkSamples - overlapSamples
+
+	combined := ""
+	for start := 0; start < len(samples); start += strideSamples {
 		end := start + maxChunkSamples
 		if end > len(samples) {
 			end = len(samples)
@@ -396,18 +412,21 @@ func TranscribeParakeet(samples []float32) (string, error) {
 		if end-start < 320 {
 			break
 		}
-		txt, err := transcribeParakeetSegmentLocked(samples[start:end])
+		txt, err := transcribeParakeetSegmentLocked(samples[start:end], trie)
 		if err != nil {
 			return "", err
 		}
 		if txt != "" {
-			parts = append(parts, txt)
+			combined = stitchTranscriptOverlap(combined, txt)
+		}
+		if end >= len(samples) {
+			break
 		}
 	}
-	return strings.TrimSpace(strings.Join(parts, " ")), nil
+	return strings.TrimSpace(combined), nil
 }
 
-func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
+func transcribeParakeetSegmentLocked(pcm []float32, trie *hotwordTrie) (string, error) {
 	// 1. Preprocessor: waveforms [1, N], waveforms_lens [1] -> features, features_lens
 	waveTensor, err := ort.NewTensor(ort.NewShape(1, int64(len(pcm))), pcm)
 	if err != nil {
@@ -541,6 +560,7 @@ func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
 	durations := parakeetCfg.Durations
 
 	var decodedTokens []int
+	trieNode := 0
 
 	for frame < validFrames && steps > 0 {
 		if frame != lastFrame {
@@ -576,6 +596,9 @@ func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
 				bestTok = i
 			}
 		}
+		if trie != nil {
+			bestTok, bestTokVal = trie.applyBoost(trieNode, logits, limitVocab, bestTok, bestTokVal)
+		}
 
 		bestDurIdx := 0
 		bestDurVal := float32(-math.MaxFloat32)
@@ -593,6 +616,7 @@ func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
 
 		if bestTok != parakeetCfg.BlankTokenID {
 			decodedTokens = append(decodedTokens, bestTok)
+			trieNode = trie.step(trieNode, bestTok)
 			targetBuf[0] = int32(bestTok)
 			if len(decOutVals) >= 4 && decOutVals[2] != nil && decOutVals[3] != nil {
 				s1T.Destroy()

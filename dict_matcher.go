@@ -692,6 +692,65 @@ func BuildWhisperInitialPrompt(dictWords []string, maxWords int) string {
 	return strings.Join(chosen, ", ")
 }
 
+// BuildWhisperProsePrompt builds natural-prose conditioning for Whisper's initial_prompt
+// using the actual preceding text from UI Automation + compact domain/personal vocabulary.
+// Natural prose dramatically outperforms raw comma lists and avoids comma-list hallucinations.
+func BuildWhisperProsePrompt(precedingText string, dictWords []string, maxWords int) string {
+	var parts []string
+	if pre := strings.TrimSpace(precedingText); pre != "" {
+		// Take last ~140 runes at a word boundary
+		runes := []rune(pre)
+		if len(runes) > 140 {
+			pre = string(runes[len(runes)-140:])
+			if idx := strings.IndexByte(pre, ' '); idx >= 0 && idx < 24 {
+				pre = strings.TrimSpace(pre[idx+1:])
+			}
+		}
+		if pre != "" {
+			parts = append(parts, pre)
+		}
+	}
+	if terms := BuildWhisperInitialPrompt(dictWords, maxWords); terms != "" {
+		parts = append(parts, "Glossary: "+terms+".")
+	}
+	return strings.Join(parts, " ")
+}
+
+var knownHallucinations = map[string]struct{}{
+	"thank you":                           {},
+	"thank you.":                          {},
+	"thank you for watching":              {},
+	"thank you for watching.":             {},
+	"thanks for watching":                 {},
+	"thanks for watching.":                {},
+	"thank you very much":                 {},
+	"thank you very much.":                {},
+	"please subscribe":                    {},
+	"like and subscribe":                  {},
+	"subtitles by":                        {},
+	"amara.org":                           {},
+	"you":                                 {},
+	"you.":                                {},
+	"bye":                                 {},
+	"bye.":                                {},
+	"mbc":                                 {},
+	"silence":                             {},
+}
+
+func isKnownHallucinationPhrase(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return true
+	}
+	if _, ok := knownHallucinations[low]; ok {
+		return true
+	}
+	return strings.Contains(low, "subtitles by") ||
+		strings.Contains(low, "amara.org") ||
+		strings.Contains(low, "thank you for watching") ||
+		strings.Contains(low, "thanks for watching")
+}
+
 // SelectRelevantDictionaryWords returns up to maxCandidates dictionary entries
 // that best match words or N-word phrases in text, keeping LLM prompts focused.
 func SelectRelevantDictionaryWords(text string, dictWords []string, maxCandidates int) []string {

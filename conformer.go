@@ -6,6 +6,7 @@ import (
 	"math/cmplx"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 
 	sp "github.com/tggo/goSentencePiece"
@@ -169,25 +170,9 @@ func fft(x []complex128) []complex128 {
 	return y
 }
 
-// resample performs simple linear resampling of the input waveform.
+// resample performs Lanczos-3 windowed-sinc anti-aliased resampling of the input waveform.
 func resample(input []float32, fromRate, toRate int) []float32 {
-	if fromRate == toRate {
-		return input
-	}
-	ratio := float64(fromRate) / float64(toRate)
-	outLen := int(float64(len(input)) / ratio)
-	output := make([]float32, outLen)
-	for i := 0; i < outLen; i++ {
-		pos := float64(i) * ratio
-		idx := int(pos)
-		frac := pos - float64(idx)
-		if idx+1 < len(input) {
-			output[i] = input[idx]*(1.0-float32(frac)) + input[idx+1]*float32(frac)
-		} else {
-			output[i] = input[idx]
-		}
-	}
-	return output
+	return resampleSinc(input, fromRate, toRate)
 }
 
 // reflectPad pads the input waveform at both ends by pad samples using reflection.
@@ -463,9 +448,19 @@ func TranscribeIndicConformer(samples []float32) (string, error) {
 	return transcribeIndicConformerWithConfig(samples, loadConfig())
 }
 
+func transcribeIndicConformerWithHotwords(samples []float32, cfg Config, hotwords []string) (string, error) {
+	conformerMutex.Lock()
+	defer conformerMutex.Unlock()
+	return transcribeIndicConformerLocked(samples, cfg, hotwords)
+}
+
 func transcribeIndicConformerWithConfig(samples []float32, cfg Config) (string, error) {
 	conformerMutex.Lock()
 	defer conformerMutex.Unlock()
+	return transcribeIndicConformerLocked(samples, cfg, nil)
+}
+
+func transcribeIndicConformerLocked(samples []float32, cfg Config, hotwords []string) (string, error) {
 	if len(samples) < 257 {
 		return "", fmt.Errorf("audio is too short to process")
 	}
@@ -511,25 +506,57 @@ func transcribeIndicConformerWithConfig(samples []float32, cfg Config) (string, 
 	vocabSize := int(outShape[2])
 	logprobsData := logprobsTensor.GetData()
 
+	var trie *hotwordTrie
+	if len(hotwords) > 0 && conformerTokenizer != nil {
+		trie = newHotwordTrie()
+		inserted := 0
+		for _, hw := range hotwords {
+			hw = strings.TrimSpace(hw)
+			if len(hw) < 3 || len(hw) > 40 {
+				continue
+			}
+			if localIDs, encErr := conformerTokenizer.Encode(hw); encErr == nil && len(localIDs) > 0 {
+				globalIDs := make([]int, len(localIDs))
+				for i, lid := range localIDs {
+					globalIDs[i] = lid + 2560
+				}
+				trie.insert(globalIDs)
+				inserted++
+				if inserted >= 128 {
+					break
+				}
+			}
+		}
+		if inserted == 0 {
+			trie = nil
+		}
+	}
+
 	var decodedIDs []int
 	var lastID int = -1
+	trieNode := 0
 
 	for tIdx := 0; tIdx < tPrime; tIdx++ {
 		bestIdx := 0
 		bestVal := float32(-1e30)
 		offset := tIdx * vocabSize
+		frameLogits := logprobsData[offset : offset+vocabSize]
 		for vIdx := 0; vIdx < vocabSize; vIdx++ {
-			val := logprobsData[offset+vIdx]
+			val := frameLogits[vIdx]
 			if val > bestVal {
 				bestVal = val
 				bestIdx = vIdx
 			}
+		}
+		if trie != nil {
+			bestIdx, bestVal = trie.applyBoost(trieNode, frameLogits, vocabSize, bestIdx, bestVal)
 		}
 
 		if bestIdx != lastID {
 			if bestIdx != 5632 { // Ignore blank token
 				localID := bestIdx - 2560
 				decodedIDs = append(decodedIDs, localID)
+				trieNode = trie.step(trieNode, bestIdx)
 			}
 			lastID = bestIdx
 		}

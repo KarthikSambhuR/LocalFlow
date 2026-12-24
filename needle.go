@@ -24,11 +24,19 @@ var (
 	loadedNeedleCactBuffer []byte
 )
 
+type needleWord struct {
+	Word        string  `json:"word"`
+	Start       float64 `json:"start"`
+	End         float64 `json:"end"`
+	Probability float64 `json:"probability"`
+}
+
 type needleTranscriptionResult struct {
-	Text      string  `json:"text"`
-	Language  string  `json:"language"`
-	TTFTMs    float64 `json:"ttft_ms"`
-	DecodeTPS float64 `json:"decode_tps"`
+	Text      string       `json:"text"`
+	Language  string       `json:"language"`
+	TTFTMs    float64      `json:"ttft_ms"`
+	DecodeTPS float64      `json:"decode_tps"`
+	Words     []needleWord `json:"words"`
 }
 
 // IsNeedleWhistleActive returns true if the specified model is the Cactus Whistle .cact model.
@@ -104,6 +112,12 @@ func UnloadNeedleWhistle() {
 
 // TranscribeNeedleWhistle transcribes 16kHz float32 mono PCM samples using the Cactus Whistle engine.
 func TranscribeNeedleWhistle(samples []float32, lang string) (string, error) {
+	return TranscribeNeedleWhistleWithKeywords(samples, lang, nil)
+}
+
+// TranscribeNeedleWhistleWithKeywords transcribes 16kHz float32 mono PCM using native
+// keyword biasing (newline-separated words/phrases) and word-level confidence filtering.
+func TranscribeNeedleWhistleWithKeywords(samples []float32, lang string, keywords []string) (string, error) {
 	if len(samples) == 0 {
 		return "", nil
 	}
@@ -124,12 +138,37 @@ func TranscribeNeedleWhistle(samples []float32, lang string) (string, error) {
 		defer C.free(unsafe.Pointer(cLang))
 	}
 
+	var cKeywords *C.char
+	if len(keywords) > 0 {
+		seen := make(map[string]struct{}, len(keywords))
+		var cleaned []string
+		for _, kw := range keywords {
+			kw = strings.TrimSpace(kw)
+			if len(kw) < 2 || len(kw) > 48 {
+				continue
+			}
+			low := strings.ToLower(kw)
+			if _, dup := seen[low]; dup {
+				continue
+			}
+			seen[low] = struct{}{}
+			cleaned = append(cleaned, kw)
+			if len(cleaned) >= 64 {
+				break
+			}
+		}
+		if len(cleaned) > 0 {
+			cKeywords = C.CString(strings.Join(cleaned, "\n"))
+			defer C.free(unsafe.Pointer(cKeywords))
+		}
+	}
+
 	nTokens := C.needle_transcribe(
 		(*C.float)(unsafe.Pointer(&samples[0])),
 		C.int(len(samples)),
 		cLang,
-		nil,      // keywords
-		C.int(0), // word_timestamps: 0 for dictation
+		cKeywords,
+		C.int(1), // word_timestamps: 1 to get per-word probabilities for confidence filtering
 		(*C.char)(unsafe.Pointer(&outBuf[0])),
 		C.int(len(outBuf)),
 	)
@@ -152,5 +191,22 @@ func TranscribeNeedleWhistle(samples []float32, lang string) (string, error) {
 		return cleanSoundTags(cStr), nil
 	}
 
-	return cleanSoundTags(res.Text), nil
+	cleaned := cleanSoundTags(res.Text)
+	if cleaned == "" {
+		return "", nil
+	}
+
+	// Filter ultra-low-confidence noise hallucinations using word probabilities
+	if len(res.Words) > 0 {
+		var probSum float64
+		for _, w := range res.Words {
+			probSum += w.Probability
+		}
+		avgProb := probSum / float64(len(res.Words))
+		if avgProb < 0.22 && isKnownHallucinationPhrase(cleaned) {
+			return "", nil
+		}
+	}
+
+	return cleaned, nil
 }
