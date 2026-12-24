@@ -80,6 +80,7 @@ type Config struct {
 	LLMContextSize             int     `json:"llm_context_size"`
 	LLMEnableThinking          bool    `json:"llm_enable_thinking"`
 	PhoneticDictEnabled        bool    `json:"phonetic_dict_enabled"`
+	SelfLearningEnabled        bool    `json:"self_learning_enabled"`
 	AppContextEnabled          bool    `json:"app_context_enabled"`
 	LivePreviewEnabled         bool    `json:"live_preview_enabled"`
 	AudioDuckingEnabled        bool    `json:"audio_ducking_enabled"`
@@ -131,6 +132,7 @@ func loadConfig() Config {
 		LLMContextSize:             4096,
 		LLMEnableThinking:          false,
 		PhoneticDictEnabled:        true,
+		SelfLearningEnabled:        true,
 		AppContextEnabled:          true,
 		LivePreviewEnabled:         true,
 		AudioDuckingEnabled:        false,

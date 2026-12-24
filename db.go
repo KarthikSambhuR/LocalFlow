@@ -248,7 +248,15 @@ func initDB() error {
 			// Perform one-time background migration for legacy records
 			go migrateLegacyWordCounts()
 		}
+		if userVersion < 3 {
+			if err := initLearningTables(db); err == nil {
+				_, _ = db.Exec("PRAGMA user_version = 3;")
+			}
+		}
 	}
+
+	// Ensure learning tables exist even if DB was opened fresh or partially migrated
+	_ = initLearningTables(db)
 
 	return nil
 }
@@ -453,13 +461,17 @@ func UpdateRecording(id int, newText string) error {
 		return sql.ErrConnDone
 	}
 	var timestamp string
-	err := db.QueryRow(`SELECT timestamp FROM recordings WHERE id = ?`, id).Scan(&timestamp)
+	var oldText string
+	err := db.QueryRow(`SELECT timestamp, COALESCE(transcription, '') FROM recordings WHERE id = ?`, id).Scan(&timestamp, &oldText)
 	if err != nil {
 		return err
 	}
 	wc := len(strings.Fields(newText))
 	_, _ = db.Exec(`UPDATE analytics SET word_count = ? WHERE timestamp = ?`, wc, timestamp)
 	_, err = db.Exec(`UPDATE recordings SET transcription = ?, word_count = ? WHERE id = ?`, newText, wc, id)
+	if err == nil && oldText != "" && oldText != newText && loadConfig().SelfLearningEnabled {
+		go LearnFromEdit(oldText, newText, "", "history", nil)
+	}
 	return err
 }
 

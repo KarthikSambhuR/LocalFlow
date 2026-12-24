@@ -697,21 +697,29 @@ func BuildWhisperInitialPrompt(dictWords []string, maxWords int) string {
 // Natural prose dramatically outperforms raw comma lists and avoids comma-list hallucinations.
 func BuildWhisperProsePrompt(precedingText string, dictWords []string, maxWords int) string {
 	var parts []string
-	if pre := strings.TrimSpace(precedingText); pre != "" {
-		// Take last ~140 runes at a word boundary
-		runes := []rune(pre)
-		if len(runes) > 140 {
-			pre = string(runes[len(runes)-140:])
-			if idx := strings.IndexByte(pre, ' '); idx >= 0 && idx < 24 {
-				pre = strings.TrimSpace(pre[idx+1:])
-			}
+	// Only include preceding text from the current unfinished line (no trailing newline)
+	// capped at 80 runes so unrelated earlier paragraphs don't hijack Whisper's decoder.
+	if precedingText != "" && !strings.HasSuffix(precedingText, "\n") && !strings.HasSuffix(precedingText, "\r") {
+		if idx := strings.LastIndexAny(precedingText, "\r\n"); idx >= 0 {
+			precedingText = precedingText[idx+1:]
 		}
-		if pre != "" {
-			parts = append(parts, pre)
+		if pre := strings.TrimSpace(precedingText); pre != "" {
+			runes := []rune(pre)
+			if len(runes) > 80 {
+				pre = string(runes[len(runes)-80:])
+				if sp := strings.IndexByte(pre, ' '); sp >= 0 && sp < 20 {
+					pre = strings.TrimSpace(pre[sp+1:])
+				}
+			}
+			if pre != "" {
+				parts = append(parts, pre)
+			}
 		}
 	}
 	if terms := BuildWhisperInitialPrompt(dictWords, maxWords); terms != "" {
-		parts = append(parts, "Glossary: "+terms+".")
+		// Natural comma-separated vocabulary hints without "Glossary: ... ." wrapper
+		// so Whisper's decoder isn't nudged toward early sentence termination.
+		parts = append(parts, terms)
 	}
 	return strings.Join(parts, " ")
 }

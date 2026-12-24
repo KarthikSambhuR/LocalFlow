@@ -95,37 +95,34 @@ func trimSpeechVAD(samples []float32, sampleRate int) ([]float32, float32) {
 	}
 
 	rmsList := make([]float32, nFrames)
-	zcrList := make([]float32, nFrames)
 	sortedRMS := make([]float32, nFrames)
 
 	for f := 0; f < nFrames; f++ {
 		base := f * frameLen
 		var sumSq float64
-		zcr := 0
-		prev := samples[base]
 		for i := 0; i < frameLen; i++ {
 			v := samples[base+i]
 			sumSq += float64(v) * float64(v)
-			if i > 0 && ((v >= 0 && prev < 0) || (v < 0 && prev >= 0)) {
-				zcr++
-			}
-			prev = v
 		}
 		rms := float32(math.Sqrt(sumSq / float64(frameLen)))
 		rmsList[f] = rms
 		sortedRMS[f] = rms
-		zcrList[f] = float32(zcr) / float32(frameLen)
 	}
 
 	sort.Slice(sortedRMS, func(i, j int) bool { return sortedRMS[i] < sortedRMS[j] })
-	// 15th percentile estimates stationary background noise floor (fan, HVAC)
-	noiseFloor := sortedRMS[nFrames*15/100]
-	speechThresh := noiseFloor * 2.6
-	if speechThresh < 0.0025 {
-		speechThresh = 0.0025
+	// 5th percentile estimates stationary background noise floor (fan, HVAC),
+	// capped at 0.004 so continuous speech (>85% active frames) can NEVER inflate
+	// the threshold into the speech range and slice off softer start/end words.
+	noiseFloor := sortedRMS[nFrames*5/100]
+	if noiseFloor > 0.004 {
+		noiseFloor = 0.004
 	}
-	if speechThresh > 0.035 {
-		speechThresh = 0.035
+	speechThresh := noiseFloor * 1.8
+	if speechThresh < 0.0018 {
+		speechThresh = 0.0018
+	}
+	if speechThresh > 0.008 {
+		speechThresh = 0.008
 	}
 
 	firstSpeech := -1
@@ -134,9 +131,9 @@ func trimSpeechVAD(samples []float32, sampleRate int) ([]float32, float32) {
 	activeFrames := 0
 
 	for f := 0; f < nFrames; f++ {
-		// Reject pure ultra-high-ZCR hiss (>0.45) unless energy is clearly strong
-		isSpeech := rmsList[f] > speechThresh && (zcrList[f] < 0.45 || rmsList[f] > speechThresh*2.5)
-		if isSpeech {
+		// Do not reject high-ZCR frames: unvoiced consonants (/s/, /f/, /k/, /t/)
+		// naturally have high ZCR and must not be clipped at word onsets/offsets.
+		if rmsList[f] > speechThresh {
 			if firstSpeech == -1 {
 				firstSpeech = f
 			}
@@ -151,8 +148,8 @@ func trimSpeechVAD(samples []float32, sampleRate int) ([]float32, float32) {
 		return nil, 0
 	}
 
-	// Preserve 180 ms (9 frames) onset & offset padding so plosives (/p/, /t/, /k/) aren't clipped
-	const padFrames = 9
+	// Preserve 340 ms (17 frames) onset & offset padding so soft openings and trailing words aren't clipped
+	const padFrames = 17
 	startFrame := firstSpeech - padFrames
 	if startFrame < 0 {
 		startFrame = 0

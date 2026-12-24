@@ -11,12 +11,15 @@ import (
 )
 
 // ScreenContext holds text and vocabulary harvested from the active Windows UI
-// via UI Automation (and optionally clipboard) at the start of dictation.
+// via UI Automation at the start of dictation.
 type ScreenContext struct {
-	PrecedingText    string   // Up to 300 chars immediately before the caret in the focused control
-	CharsBeforeCaret string   // Last 4 chars immediately before the caret for smart spacing/casing
-	SelectedText     string   // Currently selected text, if any
-	ScreenTerms      []string // Distinctive names/identifiers harvested from the active window
+	HWND                uintptr  // Foreground window handle at dictation start
+	PrecedingText       string   // Up to 300 chars immediately before the caret in the focused control
+	CharsBeforeCaret    string   // Last 4 chars immediately before the caret for smart spacing/casing
+	SuffixAnchor        string   // Up to 40 chars immediately after the caret for post-paste edit diffing
+	SelectedText        string   // Currently selected text, if any
+	ScreenTerms         []string // Distinctive names/identifiers harvested from the active window
+	IsPrivateOrPassword bool     // True if focused element is a password field or private/incognito window
 }
 
 var (
@@ -105,12 +108,46 @@ func bstrToGoString(bstr uintptr) string {
 	return syscall.UTF16ToString(u16)
 }
 
+func isPrivateWindowTitle(title string) bool {
+	low := strings.ToLower(title)
+	return strings.Contains(low, "incognito") ||
+		strings.Contains(low, "inprivate") ||
+		strings.Contains(low, "private browsing") ||
+		strings.Contains(low, "tor browser") ||
+		strings.Contains(low, "1password") ||
+		strings.Contains(low, "bitwarden") ||
+		strings.Contains(low, "keepass")
+}
+
+func isFocusedElementPassword(el *comVtblObj) bool {
+	if el == nil {
+		return false
+	}
+	// IUIAutomationElement::get_CurrentIsPassword is vtable slot 35 (returns BOOL* = int32*)
+	var isPwd int32
+	hr, _, _ := syscall.SyscallN(el.vtbl[35], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&isPwd)))
+	return hr == 0 && isPwd != 0
+}
+
 // CaptureActiveScreenContext uses Windows UI Automation (COM) with a strict 25ms
-// budget to read the focused text field (preceding text + caret chars) and harvest
-// distinctive vocabulary from the active foreground window — zero OCR, zero network.
+// budget to read the focused text field (preceding text + caret chars + suffix anchor)
+// and harvest distinctive vocabulary from the active foreground window — zero OCR, zero network.
+// Strictly skips password fields and private/incognito windows.
 func CaptureActiveScreenContext() ScreenContext {
 	var out ScreenContext
 	deadline := time.Now().Add(25 * time.Millisecond)
+
+	hwnd, _, _ := procCtxGetForegroundWindow.Call()
+	out.HWND = hwnd
+	if hwnd != 0 {
+		titleBuf := make([]uint16, 256)
+		if tLen, _, _ := procCtxGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf))); tLen > 0 {
+			if isPrivateWindowTitle(syscall.UTF16ToString(titleBuf[:tLen])) {
+				out.IsPrivateOrPassword = true
+				return out
+			}
+		}
+	}
 
 	// Initialize COM on this goroutine's thread (safe even if already initialized).
 	hrInit, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
@@ -136,11 +173,14 @@ func CaptureActiveScreenContext() ScreenContext {
 	hr, _, _ = syscall.SyscallN(uia.vtbl[8], uintptr(unsafe.Pointer(uia)), uintptr(unsafe.Pointer(&focused)))
 	if hr == 0 && focused != nil {
 		defer comRelease(focused)
+		if isFocusedElementPassword(focused) {
+			out.IsPrivateOrPassword = true
+			return out
+		}
 		readFocusedTextPatterns(focused, &out)
 	}
 
 	// Walk active foreground window's visible UIA tree for names & identifiers within budget.
-	hwnd, _, _ := procCtxGetForegroundWindow.Call()
 	if hwnd != 0 && time.Now().Before(deadline) {
 		// IUIAutomation::ElementFromHandle is vtable slot 6
 		var rootEl *comVtblObj
@@ -170,10 +210,10 @@ func CaptureActiveScreenContext() ScreenContext {
 
 func readFocusedTextPatterns(el *comVtblObj, out *ScreenContext) {
 	// Try IUIAutomationTextPattern first (gives exact selection & caret position in Word, Chrome, VS Code, Notepad)
-	// IUIAutomationElement::GetCurrentPatternAs is vtable slot 17
+	// IUIAutomationElement::GetCurrentPatternAs is vtable slot 14
 	var textPat *comVtblObj
 	hr, _, _ := syscall.SyscallN(
-		el.vtbl[17],
+		el.vtbl[14],
 		uintptr(unsafe.Pointer(el)),
 		uiaTextPatternID,
 		uintptr(unsafe.Pointer(&iidUIATextPattern)),
@@ -193,19 +233,19 @@ func readFocusedTextPatterns(el *comVtblObj, out *ScreenContext) {
 				var selRange *comVtblObj
 				if hrE, _, _ := syscall.SyscallN(selArr.vtbl[4], uintptr(unsafe.Pointer(selArr)), 0, uintptr(unsafe.Pointer(&selRange))); hrE == 0 && selRange != nil {
 					defer comRelease(selRange)
-					// IUIAutomationTextRange::GetText is vtable slot 14 (maxLength int, *BSTR)
+					// IUIAutomationTextRange::GetText is vtable slot 12 (maxLength int, *BSTR)
 					var selBstr uintptr
-					if hrT, _, _ := syscall.SyscallN(selRange.vtbl[14], uintptr(unsafe.Pointer(selRange)), 300, uintptr(unsafe.Pointer(&selBstr))); hrT == 0 {
+					if hrT, _, _ := syscall.SyscallN(selRange.vtbl[12], uintptr(unsafe.Pointer(selRange)), 300, uintptr(unsafe.Pointer(&selBstr))); hrT == 0 {
 						out.SelectedText = bstrToGoString(selBstr)
 					}
-					// Clone selection range (slot 3) and expand backward by characters (MoveEndpointByUnit slot 12)
+					// Clone selection range (slot 3) and expand backward by characters (MoveEndpointByUnit slot 14)
 					var beforeRange *comVtblObj
 					if hrC, _, _ := syscall.SyscallN(selRange.vtbl[3], uintptr(unsafe.Pointer(selRange)), uintptr(unsafe.Pointer(&beforeRange))); hrC == 0 && beforeRange != nil {
 						defer comRelease(beforeRange)
 						// TextPatternRangeEndpoint_Start = 0, TextUnit_Character = 0, count = -300
 						var moved int32
 						syscall.SyscallN(
-							beforeRange.vtbl[12],
+							beforeRange.vtbl[14],
 							uintptr(unsafe.Pointer(beforeRange)),
 							0, // Start endpoint
 							0, // TextUnit_Character
@@ -213,33 +253,49 @@ func readFocusedTextPatterns(el *comVtblObj, out *ScreenContext) {
 							uintptr(unsafe.Pointer(&moved)),
 						)
 						// Collapse end endpoint to original selection start so we only get text BEFORE caret:
-						// MoveEndpointByRange is vtable slot 13 (srcEndpoint=1 End, targetRange=selRange, targetEndpoint=0 Start)
+						// MoveEndpointByRange is vtable slot 15 (srcEndpoint=1 End, targetRange=selRange, targetEndpoint=0 Start)
 						syscall.SyscallN(
-							beforeRange.vtbl[13],
+							beforeRange.vtbl[15],
 							uintptr(unsafe.Pointer(beforeRange)),
 							1,
 							uintptr(unsafe.Pointer(selRange)),
 							0,
 						)
 						var preBstr uintptr
-						if hrP, _, _ := syscall.SyscallN(beforeRange.vtbl[14], uintptr(unsafe.Pointer(beforeRange)), 320, uintptr(unsafe.Pointer(&preBstr))); hrP == 0 {
+						if hrP, _, _ := syscall.SyscallN(beforeRange.vtbl[12], uintptr(unsafe.Pointer(beforeRange)), 320, uintptr(unsafe.Pointer(&preBstr))); hrP == 0 {
 							pre := bstrToGoString(preBstr)
 							if pre != "" {
 								out.PrecedingText = trimTailRunes(pre, 300)
 								out.CharsBeforeCaret = trimTailRunes(pre, 4)
-								return
 							}
 						}
+					}
+					// Also capture up to 40 chars AFTER caret (suffix anchor for post-paste edit diffing)
+					var afterRange *comVtblObj
+					if hrA, _, _ := syscall.SyscallN(selRange.vtbl[3], uintptr(unsafe.Pointer(selRange)), uintptr(unsafe.Pointer(&afterRange))); hrA == 0 && afterRange != nil {
+						defer comRelease(afterRange)
+						var movedFwd int32
+						// End endpoint = 1, TextUnit_Character = 0, count = +40
+						syscall.SyscallN(afterRange.vtbl[14], uintptr(unsafe.Pointer(afterRange)), 1, 0, 40, uintptr(unsafe.Pointer(&movedFwd)))
+						// Collapse start endpoint to original selection end (src=0, target=selRange, targetEndpoint=1)
+						syscall.SyscallN(afterRange.vtbl[15], uintptr(unsafe.Pointer(afterRange)), 0, uintptr(unsafe.Pointer(selRange)), 1)
+						var sufBstr uintptr
+						if hrS2, _, _ := syscall.SyscallN(afterRange.vtbl[12], uintptr(unsafe.Pointer(afterRange)), 48, uintptr(unsafe.Pointer(&sufBstr))); hrS2 == 0 {
+							out.SuffixAnchor = bstrToGoString(sufBstr)
+						}
+					}
+					if out.PrecedingText != "" || out.SuffixAnchor != "" {
+						return
 					}
 				}
 			}
 		}
-		// Fallback: DocumentRange (vtable slot 8)
+		// Fallback: get_DocumentRange is vtable slot 7
 		var docRange *comVtblObj
-		if hrD, _, _ := syscall.SyscallN(textPat.vtbl[8], uintptr(unsafe.Pointer(textPat)), uintptr(unsafe.Pointer(&docRange))); hrD == 0 && docRange != nil {
+		if hrD, _, _ := syscall.SyscallN(textPat.vtbl[7], uintptr(unsafe.Pointer(textPat)), uintptr(unsafe.Pointer(&docRange))); hrD == 0 && docRange != nil {
 			defer comRelease(docRange)
 			var docBstr uintptr
-			if hrT, _, _ := syscall.SyscallN(docRange.vtbl[14], uintptr(unsafe.Pointer(docRange)), 600, uintptr(unsafe.Pointer(&docBstr))); hrT == 0 {
+			if hrT, _, _ := syscall.SyscallN(docRange.vtbl[12], uintptr(unsafe.Pointer(docRange)), 600, uintptr(unsafe.Pointer(&docBstr))); hrT == 0 {
 				txt := bstrToGoString(docBstr)
 				if txt != "" {
 					out.PrecedingText = trimTailRunes(txt, 300)
@@ -253,7 +309,7 @@ func readFocusedTextPatterns(el *comVtblObj, out *ScreenContext) {
 	// Fallback: IUIAutomationValuePattern (single-line inputs, search boxes, Electron/Win32 edits)
 	var valPat *comVtblObj
 	hr, _, _ = syscall.SyscallN(
-		el.vtbl[17],
+		el.vtbl[14],
 		uintptr(unsafe.Pointer(el)),
 		uiaValuePatternID,
 		uintptr(unsafe.Pointer(&iidUIAValuePattern)),

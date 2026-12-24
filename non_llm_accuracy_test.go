@@ -41,6 +41,23 @@ func TestAudioDSPFrontEnd(t *testing.T) {
 	if rms < 0.04 {
 		t.Fatalf("expected quiet speech RMS to be boosted, got %f", rms)
 	}
+
+	// 3. Regression test: continuous speech (>90% active) with quiet start/end and loud middle
+	// must NOT slice off the quiet opening or trailing speech!
+	cont := make([]float32, 48000) // 3s continuous speech
+	for i := 0; i < 16000; i++ {
+		cont[i] = float32(0.015 * math.Sin(2*math.Pi*440*float64(i)/16000.0)) // quiet start
+	}
+	for i := 16000; i < 32000; i++ {
+		cont[i] = float32(0.18 * math.Sin(2*math.Pi*440*float64(i)/16000.0)) // loud middle
+	}
+	for i := 32000; i < 48000; i++ {
+		cont[i] = float32(0.015 * math.Sin(2*math.Pi*440*float64(i)/16000.0)) // quiet end
+	}
+	contOut := preprocessAudioForASR(cont, Config{})
+	if len(contOut) < 46000 {
+		t.Fatalf("VAD sliced off quiet start/end speech: got %d of %d samples", len(contOut), len(cont))
+	}
 }
 
 func TestStitchTranscriptOverlap(t *testing.T) {
@@ -165,7 +182,7 @@ func TestExtractDistinctiveScreenTermsAndProsePrompt(t *testing.T) {
 	}
 
 	prompt := BuildWhisperProsePrompt("We were discussing the new architecture for", []string{"LocalFlow", "Parakeet"}, 10)
-	if !strings.Contains(prompt, "We were discussing") || !strings.Contains(prompt, "Glossary: LocalFlow, Parakeet.") {
+	if !strings.Contains(prompt, "We were discussing") || !strings.Contains(prompt, "LocalFlow, Parakeet") {
 		t.Fatalf("unexpected prose prompt: %q", prompt)
 	}
 }

@@ -1884,6 +1884,142 @@ export async function setupDictionary() {
   };
 
   loadWords();
+
+  // Self-Learning Personalization controls & learned rules list
+  const selfLearnToggle = document.getElementById('selfLearningToggle');
+  const clearLearnedBtn = document.getElementById('clearLearnedBtn');
+  const learnedList = document.getElementById('learnedCorrectionsList');
+
+  const loadLearned = async () => {
+    if (!learnedList || !window.go?.main?.SettingsApp?.GetLearnedCorrections) return;
+    try {
+      const cfg = await window.go.main.SettingsApp.GetConfig();
+      if (selfLearnToggle) selfLearnToggle.checked = cfg.self_learning_enabled !== false;
+      const items = (await window.go.main.SettingsApp.GetLearnedCorrections()) || [];
+      learnedList.innerHTML = '';
+      if (items.length === 0) {
+        learnedList.innerHTML = '<div style="padding: 14px; text-align: center; font-size: 12px; color: var(--text-muted); font-style: italic;">No learned corrections yet. Edit any pasted text or history entry and LocalFlow will learn automatically.</div>';
+        return;
+      }
+      items.forEach(item => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-radius:8px;background:var(--bg-elevated,rgba(255,255,255,0.03));border:1px solid var(--border);font-size:12px;';
+        const scope = item.prev_word || item.next_word
+          ? `Context (${item.prev_word || '*'} _ ${item.next_word || '*'})`
+          : (item.app_category ? item.app_category.toUpperCase() : 'Global');
+        row.innerHTML = `
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+            <span style="color:var(--text-muted);text-decoration:line-through;">${escapeHtml(item.wrong_display)}</span>
+            <span style="opacity:0.5;">→</span>
+            <strong style="color:var(--text);">${escapeHtml(item.right_text)}</strong>
+            <span style="font-size:10px;padding:2px 6px;border-radius:999px;background:var(--accent-soft,rgba(249,115,22,0.14));color:var(--accent);">${escapeHtml(scope)}</span>
+            <span style="font-size:10px;color:var(--text-muted);">×${item.count}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input type="checkbox" class="learned-rule-toggle" ${item.auto_apply ? 'checked' : ''} title="Auto-apply this correction" />
+            <button class="dict-chip-delete-btn learned-rule-del" title="Delete rule" style="width:20px;height:20px;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </button>
+          </div>
+        `;
+        row.querySelector('.learned-rule-toggle').onchange = async (e) => {
+          await window.go.main.SettingsApp.ToggleLearnedCorrection(item.id, e.target.checked);
+        };
+        row.querySelector('.learned-rule-del').onclick = async () => {
+          await window.go.main.SettingsApp.DeleteLearnedCorrection(item.id);
+          loadLearned();
+        };
+        learnedList.appendChild(row);
+      });
+    } catch (_) {}
+  };
+
+  if (selfLearnToggle && window.go?.main?.SettingsApp?.SetSelfLearning) {
+    selfLearnToggle.onchange = async () => {
+      await window.go.main.SettingsApp.SetSelfLearning(selfLearnToggle.checked);
+    };
+  }
+  if (clearLearnedBtn && window.go?.main?.SettingsApp?.ClearLearnedCorrections) {
+    clearLearnedBtn.onclick = async () => {
+      await window.go.main.SettingsApp.ClearLearnedCorrections();
+      loadLearned();
+    };
+  }
+  if (!window.__lfLearnedFocusBound) {
+    window.__lfLearnedFocusBound = true;
+    window.addEventListener('focus', () => {
+      loadLearned();
+    });
+  }
+  loadLearned();
+
+  // Voice Snippets & Macros controls
+  const snipTriggerInput = document.getElementById('snippetTriggerInput');
+  const snipExpansionInput = document.getElementById('snippetExpansionInput');
+  const addSnippetBtn = document.getElementById('addSnippetBtn');
+  const snippetsList = document.getElementById('voiceSnippetsList');
+
+  const loadSnippets = async () => {
+    if (!snippetsList || !window.go?.main?.SettingsApp?.GetVoiceSnippets) return;
+    try {
+      const items = (await window.go.main.SettingsApp.GetVoiceSnippets()) || [];
+      snippetsList.innerHTML = '';
+      if (items.length === 0) {
+        snippetsList.innerHTML = '<div style="padding: 14px; text-align: center; font-size: 12px; color: var(--text-muted); font-style: italic;">No voice snippets yet. Add a trigger like &ldquo;my email&rdquo; or &ldquo;my calendly&rdquo; above.</div>';
+        return;
+      }
+      items.forEach(item => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-radius:8px;background:var(--bg-elevated,rgba(255,255,255,0.03));border:1px solid var(--border);font-size:12px;';
+        row.innerHTML = `
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;overflow:hidden;">
+            <span style="font-weight:600;color:var(--accent);white-space:nowrap;">“${escapeHtml(item.trigger)}”</span>
+            <span style="opacity:0.5;">→</span>
+            <span style="color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(item.expansion)}">${escapeHtml(item.expansion)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            <label class="toggle-switch" title="Enable/Disable snippet">
+              <input type="checkbox" class="snippet-toggle" ${item.enabled ? 'checked' : ''} />
+              <span class="toggle-track"></span>
+            </label>
+            <button class="dict-chip-delete-btn snippet-del" title="Delete snippet" style="width:20px;height:20px;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </button>
+          </div>
+        `;
+        row.querySelector('.snippet-toggle').onchange = async (e) => {
+          await window.go.main.SettingsApp.ToggleVoiceSnippet(item.id, e.target.checked);
+        };
+        row.querySelector('.snippet-del').onclick = async () => {
+          await window.go.main.SettingsApp.DeleteVoiceSnippet(item.id);
+          loadSnippets();
+        };
+        snippetsList.appendChild(row);
+      });
+    } catch (_) {}
+  };
+
+  const addSnippet = async () => {
+    if (!snipTriggerInput || !snipExpansionInput || !window.go?.main?.SettingsApp?.AddVoiceSnippet) return;
+    const trigger = snipTriggerInput.value.trim();
+    const expansion = snipExpansionInput.value.trim();
+    if (!trigger || !expansion) return;
+    try {
+      await window.go.main.SettingsApp.AddVoiceSnippet(trigger, expansion);
+      snipTriggerInput.value = '';
+      snipExpansionInput.value = '';
+      snipTriggerInput.focus();
+      loadSnippets();
+    } catch (_) {}
+  };
+
+  if (addSnippetBtn) addSnippetBtn.onclick = addSnippet;
+  if (snipExpansionInput) {
+    snipExpansionInput.onkeydown = (e) => {
+      if (e.key === 'Enter') addSnippet();
+    };
+  }
+  loadSnippets();
 }
 
 export async function setupManglishPersonalization() {

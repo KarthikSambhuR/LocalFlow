@@ -85,7 +85,7 @@ settingsModal.innerHTML = `
           <span>Shortcut</span>
           <div><kbd id="sideK1">Ctrl</kbd><b>+</b><kbd id="sideK2">Win</kbd></div>
         </div>
-        <div class="app-version-label" id="appVersionLabel">LocalFlow v1.6.2</div>
+        <div class="app-version-label" id="appVersionLabel">LocalFlow v1.7.0</div>
       </div>
     </div>
     <div class="settings-content">
@@ -498,6 +498,39 @@ settingsModal.innerHTML = `
             <div class="vocab-list-section">
               <div class="vocab-list-label">Active Keywords</div>
               <div id="dictWordsList" class="dict-chips-grid"></div>
+            </div>
+
+            <div class="vocab-list-section" style="margin-top: 22px; border-top: 1px solid var(--border); padding-top: 18px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 12px;">
+                <div>
+                  <div class="vocab-list-label" style="margin-bottom: 2px;">Self-Learning Corrections</div>
+                  <div style="font-size: 12px; color: var(--text-muted);">Automatically learns from your post-paste &amp; history edits locally (never reads passwords).</div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <label class="toggle-switch" title="Enable/Disable Self-Learning Personalization">
+                    <input type="checkbox" id="selfLearningToggle" checked />
+                    <span class="toggle-track"></span>
+                  </label>
+                  <button id="clearLearnedBtn" class="kbd-btn" style="height: 28px; padding: 0 10px; font-size: 11px;">Clear All</button>
+                </div>
+              </div>
+              <div id="learnedCorrectionsList" style="display: flex; flex-direction: column; gap: 6px;"></div>
+            </div>
+
+            <div class="vocab-list-section" style="margin-top: 22px; border-top: 1px solid var(--border); padding-top: 18px;">
+              <div style="margin-bottom: 10px;">
+                <div class="vocab-list-label" style="margin-bottom: 2px;">Voice Snippets &amp; Macros</div>
+                <div style="font-size: 12px; color: var(--text-muted);">Say a short trigger phrase (e.g. &ldquo;my email&rdquo;) to expand it verbatim into a full address, link, or template.</div>
+              </div>
+              <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
+                <input type="text" id="snippetTriggerInput" class="lf-input" placeholder="Trigger phrase (e.g. my email)" style="flex: 1; min-width: 150px;" />
+                <input type="text" id="snippetExpansionInput" class="lf-input" placeholder="Expands to (e.g. you@example.com)" style="flex: 2; min-width: 200px;" />
+                <button id="addSnippetBtn" class="lf-btn-primary" style="white-space: nowrap;">
+                  <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  Add Snippet
+                </button>
+              </div>
+              <div id="voiceSnippetsList" style="display: flex; flex-direction: column; gap: 6px;"></div>
             </div>
           </div>
 

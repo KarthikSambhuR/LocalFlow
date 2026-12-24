@@ -1065,6 +1065,7 @@ func (a *App) listenToKeyboard() {
 			}
 
 			if shouldBeRecording && !recordingNow && !processingNow {
+				CancelActivePostPasteTracking()
 				a.mutex.Lock()
 				isRecording = true
 				a.isMicReady = false
@@ -1087,12 +1088,34 @@ func (a *App) listenToKeyboard() {
 				go func(gen uint64) {
 					detected := DetectActiveAppContext()
 					screen := CaptureActiveScreenContext()
+					if !screen.IsPrivateOrPassword {
+						if clipTerms := harvestClipboardTerms(12); len(clipTerms) > 0 {
+							screen.ScreenTerms = MergeDictionaryWords(screen.ScreenTerms, clipTerms)
+						}
+						if detected.Category == "dev" {
+							if devTerms := harvestDevWorkspaceTerms(detected, 16); len(devTerms) > 0 {
+								screen.ScreenTerms = MergeDictionaryWords(screen.ScreenTerms, devTerms)
+							}
+						}
+					}
 					a.mutex.Lock()
 					if a.overlayGen.Load() == gen {
 						a.activeAppCtx = detected
 						a.activeScreenCtx = screen
 					}
 					a.mutex.Unlock()
+
+					// Offline WinRT OCR fallback ONLY for non-UIA surfaces (canvas, PDF, Figma, slides)
+					// where UIA harvested fewer than 3 terms. Runs after fast-path context is saved so it never blocks.
+					if !screen.IsPrivateOrPassword && screen.HWND != 0 && len(screen.ScreenTerms) < 3 {
+						if ocrTerms := captureWindowOCRTerms(screen.HWND, 18); len(ocrTerms) > 0 {
+							a.mutex.Lock()
+							if a.overlayGen.Load() == gen {
+								a.activeScreenCtx.ScreenTerms = MergeDictionaryWords(a.activeScreenCtx.ScreenTerms, ocrTerms)
+							}
+							a.mutex.Unlock()
+						}
+					}
 				}(a.overlayGen.Load())
 
 				a.streamingWG.Add(1)
@@ -1679,12 +1702,19 @@ func (a *App) transcribe() {
 	activeScreenCtx := a.activeScreenCtx
 	a.mutex.Unlock()
 	combinedDict := MergeDictionaryWords(dictWords, activeScreenCtx.ScreenTerms)
+	if cfg.SelfLearningEnabled {
+		combinedDict = MergeDictionaryWords(combinedDict, GetLearnedHotwords())
+	}
 	effectiveDict, appContextHint := refinementContext(cfg, activeAppCtx, result, combinedDict)
 	var llmTimeUs int64
+	var appliedLearned []AppliedLearnedRule
 	if !isBlank {
 		// Non-LLM deterministic accuracy pipeline (<1ms): disfluencies, stutters,
 		// voice commands, ITN (numbers/currencies/times/emails/dev flags), and homophones.
 		result = ApplyNonLLMPostProcess(result, activeAppCtx.Category)
+		if cfg.SelfLearningEnabled {
+			result, appliedLearned = ApplyLearnedPersonalization(result, activeAppCtx.Category)
+		}
 		if cfg.PhoneticDictEnabled {
 			result = ApplyPhoneticDictionary(result, combinedDict)
 		}
@@ -1709,6 +1739,9 @@ func (a *App) transcribe() {
 	}
 	if isBlank {
 		fmt.Println("Blank transcription; samples:", len(cacheCopy), "duration_ms:", durationMs, "whisper_failed:", whisperFailed)
+	} else {
+		// Expand user-defined Voice Snippets & Macros verbatim (after optional LLM so expansions are never altered).
+		result = ApplyVoiceSnippets(result)
 	}
 
 	// Cursor-aware smart spacing, mid-sentence casing, and seam deduplication right before paste.
@@ -1734,6 +1767,9 @@ func (a *App) transcribe() {
 				fmt.Println("[Keyboard] Keys held, leaving transcript on clipboard")
 			} else {
 				pasteCtrlV()
+				if cfg.SelfLearningEnabled && !activeScreenCtx.IsPrivateOrPassword {
+					StartPostPasteTracking(activeScreenCtx, pasteText, activeAppCtx.Category, appliedLearned)
+				}
 			}
 		}
 	}
@@ -2597,9 +2633,12 @@ func (a *App) transcribeChunk(chunk []float32) string {
 	screenCtx := a.activeScreenCtx
 	a.mutex.Unlock()
 	var hotwords []string
-	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled {
+	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled || cfg.SelfLearningEnabled {
 		words, _ := GetDictionaryWords()
 		hotwords = MergeDictionaryWords(recognitionWords(cfg, activeCtx, words), screenCtx.ScreenTerms)
+		if cfg.SelfLearningEnabled {
+			hotwords = MergeDictionaryWords(hotwords, GetLearnedHotwords())
+		}
 	}
 
 	isGemmaAudioSTT := isGemmaAudioSTTModel(cfg.ActiveModel)
@@ -2683,21 +2722,23 @@ func (a *App) transcribeChunk(chunk []float32) string {
 	wParams.logprob_thold = C.float(-1.0)
 	wParams.n_threads = C.int(optimalInferenceThreads())
 	wParams.translate = C.bool(false)
-	wParams.no_timestamps = C.bool(true)
+	// Keep timestamps enabled and single_segment=false so mid-utterance pauses
+	// never cause Whisper to emit <|endoftext|> early and drop trailing clauses.
+	wParams.no_timestamps = C.bool(false)
 	wParams.no_context = C.bool(true)
-	wParams.single_segment = C.bool(len(whisperBuf) <= 30*16000)
+	wParams.single_segment = C.bool(false)
 	wParams.suppress_blank = C.bool(true)
 	wParams.suppress_nst = C.bool(true)
 	wParams.no_speech_thold = C.float(0.7)
-	// Dynamically shrink encoder audio_ctx for short utterances so Whisper doesn't
-	// waste 80%+ of encoder FLOPs attending to 30s of zero-padding.
-	if len(whisperBuf) < 25*16000 {
-		ctxFrames := (len(whisperBuf)*1500)/(30*16000) + 128
+	// Dynamically shrink encoder audio_ctx for short utterances with generous
+	// headroom (+256 frames = +5.1s, min 512 frames = 10.2s) so edges never truncate.
+	if len(whisperBuf) < 20*16000 {
+		ctxFrames := (len(whisperBuf)*1500)/(30*16000) + 256
 		ctxFrames = ((ctxFrames + 63) / 64) * 64
-		if ctxFrames < 256 {
-			ctxFrames = 256
+		if ctxFrames < 512 {
+			ctxFrames = 512
 		}
-		if ctxFrames < 1400 {
+		if ctxFrames < 1280 {
 			wParams.audio_ctx = C.int(ctxFrames)
 		}
 	}
@@ -2706,7 +2747,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 
 	var initialPromptC *C.char
 	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled {
-		if promptStr := BuildWhisperProsePrompt(screenCtx.PrecedingText, hotwords, 20); promptStr != "" {
+		if promptStr := BuildWhisperProsePrompt(screenCtx.PrecedingText, hotwords, 12); promptStr != "" {
 			initialPromptC = C.CString(promptStr)
 			wParams.initial_prompt = initialPromptC
 		}

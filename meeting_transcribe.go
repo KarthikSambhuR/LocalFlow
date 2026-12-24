@@ -278,19 +278,19 @@ func transcribeWhisperWithModel(cfg Config, modelName string, samples []float32,
 	wParams.logprob_thold = C.float(-1.0)
 	wParams.n_threads = C.int(optimalInferenceThreads())
 	wParams.translate = C.bool(false)
-	wParams.no_timestamps = C.bool(true)
+	wParams.no_timestamps = C.bool(false)
 	wParams.no_context = C.bool(true)
-	wParams.single_segment = C.bool(len(samples) <= 30*16000)
+	wParams.single_segment = C.bool(false)
 	wParams.suppress_blank = C.bool(true)
 	wParams.suppress_nst = C.bool(true)
 	wParams.no_speech_thold = C.float(0.7)
-	if len(samples) < 25*16000 {
-		ctxFrames := (len(samples)*1500)/(30*16000) + 128
+	if len(samples) < 20*16000 {
+		ctxFrames := (len(samples)*1500)/(30*16000) + 256
 		ctxFrames = ((ctxFrames + 63) / 64) * 64
-		if ctxFrames < 256 {
-			ctxFrames = 256
+		if ctxFrames < 512 {
+			ctxFrames = 512
 		}
-		if ctxFrames < 1400 {
+		if ctxFrames < 1280 {
 			wParams.audio_ctx = C.int(ctxFrames)
 		}
 	}

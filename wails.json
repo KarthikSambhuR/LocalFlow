@@ -2,7 +2,7 @@
   "$schema": "https://wails.io/schemas/config.v2.json",
   "name": "LocalFlow",
   "info": {
-    "productVersion": "1.6.2"
+    "productVersion": "1.7.0"
   },
   "outputfilename": "LocalFlow",
   "frontend:install": "npm install",

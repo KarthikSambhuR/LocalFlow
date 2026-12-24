@@ -160,6 +160,7 @@ func startKeyboardHook() <-chan keyEvent {
 				info := (*kbdLLHookStruct)(unsafe.Pointer(l))
 				down := w == wmKeyDown || w == wmSysKeyDown
 				if info.flags&llkhfInjected == 0 && (down || w == wmKeyUp || w == wmSysKeyUp) {
+					notifyPostPasteKey(info.vkCode, down)
 					refresh()
 					d := state.handle(normalizeRawcode(info.vkCode), down, time.Now())
 					if d.changed {

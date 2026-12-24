@@ -351,6 +351,46 @@ func (s *SettingsApp) SetAudioDucking(enabled bool) {
 	saveConfig(cfg)
 }
 
+func (s *SettingsApp) SetSelfLearning(enabled bool) {
+	cfg := loadConfig()
+	cfg.SelfLearningEnabled = enabled
+	saveConfig(cfg)
+}
+
+func (s *SettingsApp) GetLearnedCorrections() []LearnedCorrection {
+	list, _ := GetLearnedCorrections()
+	return list
+}
+
+func (s *SettingsApp) ToggleLearnedCorrection(id int, enabled bool) error {
+	return ToggleLearnedCorrection(id, enabled)
+}
+
+func (s *SettingsApp) DeleteLearnedCorrection(id int) error {
+	return DeleteLearnedCorrection(id)
+}
+
+func (s *SettingsApp) ClearLearnedCorrections() error {
+	return ClearLearnedCorrections()
+}
+
+func (s *SettingsApp) GetVoiceSnippets() []VoiceSnippet {
+	list, _ := GetVoiceSnippets()
+	return list
+}
+
+func (s *SettingsApp) AddVoiceSnippet(trigger, expansion string) error {
+	return AddVoiceSnippet(trigger, expansion)
+}
+
+func (s *SettingsApp) ToggleVoiceSnippet(id int, enabled bool) error {
+	return ToggleVoiceSnippet(id, enabled)
+}
+
+func (s *SettingsApp) DeleteVoiceSnippet(id int) error {
+	return DeleteVoiceSnippet(id)
+}
+
 func (s *SettingsApp) SetProcessingEngine(engine string) {
 	cfg := loadConfig()
 	if engine != "vulkan" && engine != "cuda" {
