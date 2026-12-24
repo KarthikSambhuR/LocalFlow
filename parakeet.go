@@ -53,6 +53,11 @@ var (
 	parakeetEncOut      []string
 	parakeetDecIn       []string
 	parakeetDecOut      []string
+	parakeetDecIdxEnc   int
+	parakeetDecIdxTgt   int
+	parakeetDecIdxLen   int
+	parakeetDecIdxS1    int
+	parakeetDecIdxS2    int
 )
 
 // IsParakeetActive reports whether modelName refers to an ONNX Parakeet model.
@@ -265,18 +270,28 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 		}
 	}
 
-	opts, err := ort.NewSessionOptions()
+	// Preprocessor (1MB mel) and autoregressive LSTM decoder_joint run dramatically faster on CPU
+	// than DirectML because tiny per-token GPU dispatches incur hundreds of PCIe/DML syncs per utterance.
+	cpuOpts, err := ort.NewSessionOptions()
 	if err != nil {
-		return fmt.Errorf("failed to create ONNX session options: %w", err)
+		return fmt.Errorf("failed to create ONNX CPU session options: %w", err)
 	}
-	defer opts.Destroy()
+	defer cpuOpts.Destroy()
+	applyDefaultORTOptions(cpuOpts)
+
+	encOpts, err := ort.NewSessionOptions()
+	if err != nil {
+		return fmt.Errorf("failed to create ONNX encoder session options: %w", err)
+	}
+	defer encOpts.Destroy()
+	applyDefaultORTOptions(encOpts)
 
 	if cfg.ProcessingEngine == "vulkan" {
 		gpuIndex := resolveDirectMLDeviceIndex(cfg.SelectedGPU)
-		if errDML := opts.AppendExecutionProviderDirectML(gpuIndex); errDML != nil {
+		if errDML := encOpts.AppendExecutionProviderDirectML(gpuIndex); errDML != nil {
 			fmt.Printf("[Parakeet] Warning: Failed to enable DirectML on DXGI GPU %d (falling back to CPU): %v\n", gpuIndex, errDML)
 		} else {
-			fmt.Printf("[Parakeet] Enabled ONNX GPU acceleration (DirectML) on DXGI GPU %d\n", gpuIndex)
+			fmt.Printf("[Parakeet] Enabled ONNX GPU acceleration (DirectML) on DXGI GPU %d for encoder (CPU for decoder_joint)\n", gpuIndex)
 		}
 	}
 
@@ -284,20 +299,36 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 	encInNames, encOutNames := ioNames(encIns), ioNames(encOuts)
 	decInNames, decOutNames := ioNames(decIns), ioNames(decOuts)
 
-	preSess, err := ort.NewDynamicAdvancedSession(prePath, preInNames, preOutNames, opts)
+	preSess, err := ort.NewDynamicAdvancedSession(prePath, preInNames, preOutNames, cpuOpts)
 	if err != nil {
 		return fmt.Errorf("failed to load Parakeet preprocessor: %w", err)
 	}
-	encSess, err := ort.NewDynamicAdvancedSession(encPath, encInNames, encOutNames, opts)
+	encSess, err := ort.NewDynamicAdvancedSession(encPath, encInNames, encOutNames, encOpts)
 	if err != nil {
 		preSess.Destroy()
 		return fmt.Errorf("failed to load Parakeet encoder: %w", err)
 	}
-	decSess, err := ort.NewDynamicAdvancedSession(decPath, decInNames, decOutNames, opts)
+	decSess, err := ort.NewDynamicAdvancedSession(decPath, decInNames, decOutNames, cpuOpts)
 	if err != nil {
 		preSess.Destroy()
 		encSess.Destroy()
 		return fmt.Errorf("failed to load Parakeet decoder: %w", err)
+	}
+
+	idxEnc, idxTgt, idxLen, idxS1, idxS2 := -1, -1, -1, -1, -1
+	for idx, name := range decInNames {
+		switch name {
+		case "encoder_outputs":
+			idxEnc = idx
+		case "targets":
+			idxTgt = idx
+		case "target_length":
+			idxLen = idx
+		case "input_states_1":
+			idxS1 = idx
+		case "input_states_2":
+			idxS2 = idx
+		}
 	}
 
 	parakeetPreproc = preSess
@@ -310,6 +341,7 @@ func LoadParakeetSessions(modelDir string, modelID string) error {
 	parakeetPreIn, parakeetPreOut = preInNames, preOutNames
 	parakeetEncIn, parakeetEncOut = encInNames, encOutNames
 	parakeetDecIn, parakeetDecOut = decInNames, decOutNames
+	parakeetDecIdxEnc, parakeetDecIdxTgt, parakeetDecIdxLen, parakeetDecIdxS1, parakeetDecIdxS2 = idxEnc, idxTgt, idxLen, idxS1, idxS2
 	parakeetCachedDir = modelDir
 	parakeetCachedEng = cfg.ProcessingEngine
 	parakeetCachedGPU = cfg.SelectedGPU
@@ -434,88 +466,98 @@ func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
 	}
 	encData := encTensor.GetData() // row-major [1, D, T_max]
 
-	// 3. Greedy TDT decoding loop
+	// Transpose encoder output [D, T_max] -> contiguous [validFrames, D] once for cache-friendly frame slices.
+	encTransposed := make([]float32, validFrames*encDim)
+	for d := 0; d < encDim; d++ {
+		srcRow := encData[d*encMaxFrames : d*encMaxFrames+validFrames]
+		for f := 0; f < validFrames; f++ {
+			encTransposed[f*encDim+d] = srcRow[f]
+		}
+	}
+
+	// 3. Greedy TDT decoding loop with reused input tensors & zero-copy LSTM state handoff
 	stateLen := int(parakeetStateLayers * 1 * parakeetStateHidden)
-	state1 := make([]float32, stateLen)
-	state2 := make([]float32, stateLen)
 	stateShape := ort.NewShape(parakeetStateLayers, 1, parakeetStateHidden)
 
-	lastToken := int32(parakeetCfg.BlankTokenID)
+	var s1T ort.Value
+	var s2T ort.Value
+	s1Init, err := ort.NewTensor(stateShape, make([]float32, stateLen))
+	if err != nil {
+		return "", err
+	}
+	s1T = s1Init
+	s2Init, err := ort.NewTensor(stateShape, make([]float32, stateLen))
+	if err != nil {
+		s1T.Destroy()
+		return "", err
+	}
+	s2T = s2Init
+	defer func() {
+		if s1T != nil {
+			s1T.Destroy()
+		}
+		if s2T != nil {
+			s2T.Destroy()
+		}
+	}()
+
+	encFrameBuf := make([]float32, encDim)
+	encFrameT, err := ort.NewTensor(ort.NewShape(1, int64(encDim), 1), encFrameBuf)
+	if err != nil {
+		return "", err
+	}
+	defer encFrameT.Destroy()
+
+	targetBuf := []int32{int32(parakeetCfg.BlankTokenID)}
+	targetT, err := ort.NewTensor(ort.NewShape(1, 1), targetBuf)
+	if err != nil {
+		return "", err
+	}
+	defer targetT.Destroy()
+
+	targetLenT, err := ort.NewTensor(ort.NewShape(1), []int32{1})
+	if err != nil {
+		return "", err
+	}
+	defer targetLenT.Destroy()
+
+	decInVals := make([]ort.Value, len(parakeetDecIn))
+	if parakeetDecIdxEnc >= 0 {
+		decInVals[parakeetDecIdxEnc] = encFrameT
+	}
+	if parakeetDecIdxTgt >= 0 {
+		decInVals[parakeetDecIdxTgt] = targetT
+	}
+	if parakeetDecIdxLen >= 0 {
+		decInVals[parakeetDecIdxLen] = targetLenT
+	}
+
+	decOutVals := make([]ort.Value, len(parakeetDecOut))
+
 	frame := 0
+	lastFrame := -1
 	steps := parakeetCfg.MaxTokens * validFrames
 	vocabSize := parakeetCfg.VocabSize
 	durations := parakeetCfg.Durations
 
-	encFrameBuf := make([]float32, encDim)
-	encFrameShape := ort.NewShape(1, int64(encDim), 1)
-	targetShape := ort.NewShape(1, 1)
-	targetLenShape := ort.NewShape(1)
-
 	var decodedTokens []int
 
 	for frame < validFrames && steps > 0 {
-		for d := 0; d < encDim; d++ {
-			encFrameBuf[d] = encData[d*encMaxFrames+frame]
+		if frame != lastFrame {
+			copy(encFrameBuf, encTransposed[frame*encDim:(frame+1)*encDim])
+			lastFrame = frame
+		}
+		if parakeetDecIdxS1 >= 0 {
+			decInVals[parakeetDecIdxS1] = s1T
+		}
+		if parakeetDecIdxS2 >= 0 {
+			decInVals[parakeetDecIdxS2] = s2T
+		}
+		for i := range decOutVals {
+			decOutVals[i] = nil
 		}
 
-		encFrameT, err := ort.NewTensor(encFrameShape, encFrameBuf)
-		if err != nil {
-			return "", err
-		}
-		targetT, err := ort.NewTensor(targetShape, []int32{lastToken})
-		if err != nil {
-			encFrameT.Destroy()
-			return "", err
-		}
-		targetLenT, err := ort.NewTensor(targetLenShape, []int32{1})
-		if err != nil {
-			encFrameT.Destroy()
-			targetT.Destroy()
-			return "", err
-		}
-		s1T, err := ort.NewTensor(stateShape, state1)
-		if err != nil {
-			encFrameT.Destroy()
-			targetT.Destroy()
-			targetLenT.Destroy()
-			return "", err
-		}
-		s2T, err := ort.NewTensor(stateShape, state2)
-		if err != nil {
-			encFrameT.Destroy()
-			targetT.Destroy()
-			targetLenT.Destroy()
-			s1T.Destroy()
-			return "", err
-		}
-
-		// Map inputs by name in case order differs between exports
-		decInVals := make([]ort.Value, len(parakeetDecIn))
-		for idx, name := range parakeetDecIn {
-			switch name {
-			case "encoder_outputs":
-				decInVals[idx] = encFrameT
-			case "targets":
-				decInVals[idx] = targetT
-			case "target_length":
-				decInVals[idx] = targetLenT
-			case "input_states_1":
-				decInVals[idx] = s1T
-			case "input_states_2":
-				decInVals[idx] = s2T
-			}
-		}
-
-		decOutVals := make([]ort.Value, len(parakeetDecOut))
-		runErr := parakeetDecoder.Run(decInVals, decOutVals)
-
-		encFrameT.Destroy()
-		targetT.Destroy()
-		targetLenT.Destroy()
-		s1T.Destroy()
-		s2T.Destroy()
-
-		if runErr != nil {
+		if runErr := parakeetDecoder.Run(decInVals, decOutVals); runErr != nil {
 			return "", fmt.Errorf("Parakeet decoder failed: %w", runErr)
 		}
 
@@ -524,7 +566,11 @@ func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
 
 		bestTok := 0
 		bestTokVal := float32(-math.MaxFloat32)
-		for i := 0; i < vocabSize && i < len(logits); i++ {
+		limitVocab := vocabSize
+		if len(logits) < limitVocab {
+			limitVocab = len(logits)
+		}
+		for i := 0; i < limitVocab; i++ {
 			if logits[i] > bestTokVal {
 				bestTokVal = logits[i]
 				bestTok = i
@@ -547,20 +593,21 @@ func transcribeParakeetSegmentLocked(pcm []float32) (string, error) {
 
 		if bestTok != parakeetCfg.BlankTokenID {
 			decodedTokens = append(decodedTokens, bestTok)
-			lastToken = int32(bestTok)
-			if len(decOutVals) >= 4 {
-				if hT, ok := decOutVals[2].(*ort.Tensor[float32]); ok {
-					copy(state1, hT.GetData())
-				}
-				if cT, ok := decOutVals[3].(*ort.Tensor[float32]); ok {
-					copy(state2, cT.GetData())
-				}
+			targetBuf[0] = int32(bestTok)
+			if len(decOutVals) >= 4 && decOutVals[2] != nil && decOutVals[3] != nil {
+				s1T.Destroy()
+				s2T.Destroy()
+				s1T = decOutVals[2]
+				s2T = decOutVals[3]
+				decOutVals[2] = nil
+				decOutVals[3] = nil
 			}
 		}
 
-		for _, v := range decOutVals {
+		for i, v := range decOutVals {
 			if v != nil {
 				v.Destroy()
+				decOutVals[i] = nil
 			}
 		}
 		steps--

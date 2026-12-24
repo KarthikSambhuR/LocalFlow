@@ -3,6 +3,7 @@
 package main
 
 import (
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -41,16 +42,31 @@ const (
 var (
 	user32                = syscall.NewLazyDLL("user32.dll")
 	procFindWindowW       = user32.NewProc("FindWindowW")
+	procIsWindow          = user32.NewProc("IsWindow")
+	procGetSystemMetrics  = user32.NewProc("GetSystemMetrics")
 	procGetWindowLongPtrW = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW = user32.NewProc("SetWindowLongPtrW")
 	procShowWindow        = user32.NewProc("ShowWindow")
 	procSetWindowPos      = user32.NewProc("SetWindowPos")
+
+	cachedOverlayHWND    atomic.Uintptr
+	overlayStylesApplied atomic.Bool
 )
 
-// getHWND finds the Wails window handle by its title.
+// getHWND finds the Wails window handle by its title, caching the result for fast hotkey shows.
 func getHWND() uintptr {
+	if cached := cachedOverlayHWND.Load(); cached != 0 {
+		if valid, _, _ := procIsWindow.Call(cached); valid != 0 {
+			return cached
+		}
+		cachedOverlayHWND.Store(0)
+		overlayStylesApplied.Store(false)
+	}
 	title, _ := syscall.UTF16PtrFromString("LocalFlow Pill Overlay")
 	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(title)))
+	if hwnd != 0 {
+		cachedOverlayHWND.Store(hwnd)
+	}
 	return hwnd
 }
 
@@ -60,6 +76,7 @@ func switchToSettingsWindow() {
 	if hwnd == 0 {
 		return
 	}
+	overlayStylesApplied.Store(false)
 
 	// 1. Remove transparent/ghost styles (EXSTYLE) and add app window style
 	exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
@@ -99,19 +116,17 @@ func switchToOverlayWindow() {
 // It ALWAYS ensures the window is in overlay (ghost) mode first,
 // so opening Settings and then pressing the hotkey never shows settings again.
 func showWindowNoActivate() {
-	// Guarantee we are in overlay mode before showing the pill
-	switchToOverlayWindow()
-
 	hwnd := getHWND()
 	if hwnd == 0 {
 		return
 	}
 
-	// Ensure styles are set with frame changed before showing
-	applyOverlayStylesHWND(hwnd)
+	if !overlayStylesApplied.Load() {
+		switchToOverlayWindow()
+		overlayStylesApplied.Store(true)
+	}
 
 	procShowWindow.Call(hwnd, swShowNoActivate)
-
 	// Explicitly bring window to the top of the Z-order with HWND_TOPMOST without activating
 	procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpFlags)
 }
@@ -135,6 +150,7 @@ func applyOverlayStyles() {
 			// This removes any taskbar button created during window initialization.
 			procShowWindow.Call(hwnd, swHide)
 			applyOverlayStylesHWND(hwnd)
+			overlayStylesApplied.Store(true)
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -148,11 +164,29 @@ func applyOverlayStyles() {
 //   - WS_EX_LAYERED      → required for the above two to work correctly
 //   - WS_EX_TOOLWINDOW   → avoids showing icon in taskbar
 //   - & ^WS_EX_APPWINDOW → explicitly removes taskbar presence
+// positionOverlayBottomCenter places the compact 600x240 overlay at the bottom-center
+// of the primary screen so .module (bottom: 80px) and .live-preview-pill render in the
+// exact same screen coordinates while using 93% less transparent compositor VRAM than 1920x1080.
+func positionOverlayBottomCenter(hwnd uintptr) {
+	const (
+		pillW = 600
+		pillH = 240
+	)
+	screenW, _, _ := procGetSystemMetrics.Call(0) // SM_CXSCREEN
+	screenH, _, _ := procGetSystemMetrics.Call(1) // SM_CYSCREEN
+	if screenW == 0 || screenH == 0 {
+		return
+	}
+	x := (int(screenW) - pillW) / 2
+	y := int(screenH) - pillH
+	procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), pillW, pillH, swpNoActivate|swpFrameChanged)
+}
+
 func applyOverlayStylesHWND(hwnd uintptr) {
 	exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
 	newStyle := (exStyle & ^wsExAppWindow) | wsExLayered | wsExTransparent | wsExNoActivate | wsExToolWindow | wsExTopmost
 	procSetWindowLongPtrW.Call(hwnd, gwlExStyle, newStyle)
-	procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoActivate|swpFrameChanged)
+	positionOverlayBottomCenter(hwnd)
 }
 
 // makeWindowClickable is now superseded by switchToSettingsWindow, but kept for direct calls

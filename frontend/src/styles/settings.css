@@ -661,6 +661,12 @@ kbd {
   padding: 5px;
 }
 
+.provider-bodhan {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  padding: 3px;
+}
+
 .model-family-title-wrap {
   display: flex;
   flex-direction: column;

@@ -11,6 +11,7 @@ import hfLogo from './assets/images/hf-logo.png';
 import cactusLogo from './assets/images/cactus-logo.jpeg';
 import nvidiaLogo from './assets/images/nvidia-logo.png';
 import moondreamLogo from './assets/images/moondream-logo.png';
+import bodhanLogo from './assets/images/bodhan-logo.png';
 
 
 export function renderOrbPreview() {
@@ -769,8 +770,39 @@ const MODEL_FAMILY_ICONS = {
   hf: `<img src="${hfLogo}" alt="Hugging Face" class="brand-logo-img" style="object-fit: contain; padding: 1px;" />`,
   sarvam: `<img src="${sarvamLogo}" alt="Sarvam AI" class="brand-logo-img" style="object-fit: cover; border-radius: 6px;" />`,
   nvidia: `<img src="${nvidiaLogo}" alt="NVIDIA" class="brand-logo-img" style="object-fit: cover;" />`,
-  moondream: `<img src="${moondreamLogo}" alt="Moondream" class="brand-logo-img" style="object-fit: contain;" />`
+  moondream: `<img src="${moondreamLogo}" alt="Moondream" class="brand-logo-img" style="object-fit: contain;" />`,
+  bodhan: `<img src="${bodhanLogo}" alt="Bodhan AI" class="brand-logo-img" style="object-fit: contain; padding: 1px;" />`
 };
+
+const INDIC_TRANSCRIBE_LANGUAGES = [
+  { value: 'hi', label: 'Hindi (hi)' },
+  { value: 'ml', label: 'Malayalam (ml)' },
+  { value: 'ta', label: 'Tamil (ta)' },
+  { value: 'te', label: 'Telugu (te)' },
+  { value: 'kn', label: 'Kannada (kn)' },
+  { value: 'bn', label: 'Bengali (bn)' },
+  { value: 'mr', label: 'Marathi (mr)' },
+  { value: 'gu', label: 'Gujarati (gu)' },
+  { value: 'pa', label: 'Punjabi (pa)' },
+  { value: 'or', label: 'Odia (or)' },
+  { value: 'as', label: 'Assamese (as)' },
+  { value: 'ur', label: 'Urdu (ur)' },
+  { value: 'en', label: 'English (en)' },
+  { value: 'ne', label: 'Nepali (ne)' },
+  { value: 'sa', label: 'Sanskrit (sa)' },
+  { value: 'sd', label: 'Sindhi (sd)' },
+  { value: 'ks', label: 'Kashmiri (ks)' },
+  { value: 'gom', label: 'Konkani (gom)' },
+  { value: 'mai', label: 'Maithili (mai)' },
+  { value: 'mni', label: 'Manipuri (mni)' },
+  { value: 'brx', label: 'Bodo (brx)' },
+  { value: 'doi', label: 'Dogri (doi)' },
+  { value: 'sat', label: 'Santali (sat)' },
+  { value: 'bho', label: 'Bhojpuri (bho)' },
+  { value: 'bhb', label: 'Bhili (bhb)' },
+  { value: 'bgc', label: 'Haryanvi (bgc)' },
+  { value: 'hne', label: 'Chhattisgarhi (hne)' }
+];
 
 // Family Definitions that group models together
 const MODEL_FAMILIES_DEF = [
@@ -849,6 +881,34 @@ const MODEL_FAMILIES_DEF = [
     variants: [
       { label: 'Fast', id: 'indic-conformer-120m-int8' },
       { label: 'High Accuracy', id: 'indic-conformer-120m-fp32' }
+    ]
+  },
+  {
+    familyId: 'indic-transcribe-core',
+    type: 'whisper',
+    name: 'Indic-Transcribe Core',
+    provider: 'Bodhan AI',
+    iconKey: 'bodhan',
+    iconClass: 'provider-bodhan',
+    description: '1.2B multilingual ASR for 25 Indian languages + English in native script.',
+    variantMatcher: (m) => m.id.startsWith('indic-transcribe-core-'),
+    variants: [
+      { label: 'Fast (INT4)', id: 'indic-transcribe-core-q4' },
+      { label: 'High Accuracy (INT8)', id: 'indic-transcribe-core-int8' }
+    ]
+  },
+  {
+    familyId: 'indic-transcribe-flex',
+    type: 'whisper',
+    name: 'Indic-Transcribe Flex',
+    provider: 'Bodhan AI',
+    iconKey: 'bodhan',
+    iconClass: 'provider-bodhan',
+    description: '1.2B flexible ASR for 27 Indian languages with native, code-mixed, and Romanized modes.',
+    variantMatcher: (m) => m.id.startsWith('indic-transcribe-flex-'),
+    variants: [
+      { label: 'Balanced (INT8)', id: 'indic-transcribe-flex-int8' },
+      { label: 'High Accuracy (FP32)', id: 'indic-transcribe-flex-fp32' }
     ]
   },
   {
@@ -1216,6 +1276,29 @@ export async function setupModelsSettings() {
           </div>
         ` : '';
 
+        const indicMode = cfg?.indic_transcribe_mode || 'multilingual';
+        const indicLang = cfg?.indic_transcribe_language || 'hi';
+        const isIndicTranscribeFam = fam.familyId === 'indic-transcribe-core' || fam.familyId === 'indic-transcribe-flex';
+        const indicOptionsHtml = (isIndicTranscribeFam && mode === 'downloaded') ? `
+          <div class="gemma-options-row indic-options-row" style="padding-top: 10px; border-top: 1px solid var(--border); display: flex; flex-direction: row; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: flex-start;">
+            <div class="model-variant-selector-row" style="margin: 0;">
+              <span class="model-variant-selector-label" style="min-width: auto;">Mode</span>
+              <select class="indicTranscribeModeSelect" style="background: var(--bg-elevated, #1a1a1a); color: var(--text-primary, #fff); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; outline: none;">
+                <option value="multilingual" ${indicMode === 'multilingual' ? 'selected' : ''}>Multilingual (Auto)</option>
+                <option value="single" ${indicMode === 'single' ? 'selected' : ''}>Single Language</option>
+                <option value="code_mixed" ${indicMode === 'code_mixed' ? 'selected' : ''}>Code-Mixed</option>
+              </select>
+            </div>
+            <div class="model-variant-selector-row indicLangRow" style="margin: 0; ${indicMode === 'multilingual' ? 'display: none;' : ''}">
+              <span class="model-variant-selector-label" style="min-width: auto;">Language</span>
+              <select class="indicTranscribeLangSelect" style="background: var(--bg-elevated, #1a1a1a); color: var(--text-primary, #fff); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; outline: none;">
+                ${indicMode === 'code_mixed' ? `<option value="auto" ${indicLang === 'auto' ? 'selected' : ''}>Auto-Detect</option>` : ''}
+                ${INDIC_TRANSCRIBE_LANGUAGES.map(l => `<option value="${escapeHtml(l.value)}" ${indicLang === l.value ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+        ` : '';
+
         card.innerHTML = `
           <div class="model-family-header">
             <div class="model-family-identity">
@@ -1236,6 +1319,7 @@ export async function setupModelsSettings() {
           <div class="model-variant-selector-wrapper">
             ${(layer1Html || layer2Html) ? `<div class="model-variant-toolbar">${layer1Html}${layer2Html}</div>` : ''}
             ${gemmaOptionsHtml}
+            ${indicOptionsHtml}
 
             <div class="model-variant-details-bar">
               <div class="model-variant-meta">
@@ -1414,6 +1498,38 @@ export async function setupModelsSettings() {
             if (window.go?.main?.SettingsApp?.SetGemmaAudioManglish) {
               await window.go.main.SettingsApp.SetGemmaAudioManglish(gemmaManglishToggle.checked);
               showToast(`Gemma Direct Audio Manglish ${gemmaManglishToggle.checked ? 'enabled' : 'disabled'}`, 'success', 2000);
+            }
+          };
+        }
+
+        const indicModeSelect = card.querySelector('.indicTranscribeModeSelect');
+        const indicLangRow = card.querySelector('.indicLangRow');
+        const indicLangSelect = card.querySelector('.indicTranscribeLangSelect');
+        if (indicModeSelect) {
+          indicModeSelect.onchange = async (e) => {
+            e.stopPropagation();
+            const newMode = indicModeSelect.value;
+            if (indicLangRow) {
+              indicLangRow.style.display = newMode === 'multilingual' ? 'none' : '';
+            }
+            if (indicLangSelect && newMode === 'single' && indicLangSelect.value === 'auto') {
+              indicLangSelect.value = 'hi';
+              if (window.go?.main?.SettingsApp?.SetIndicTranscribeLanguage) {
+                await window.go.main.SettingsApp.SetIndicTranscribeLanguage('hi');
+              }
+            }
+            if (window.go?.main?.SettingsApp?.SetIndicTranscribeMode) {
+              await window.go.main.SettingsApp.SetIndicTranscribeMode(newMode);
+              showToast(`Indic-Transcribe mode set to ${indicModeSelect.options[indicModeSelect.selectedIndex]?.text || newMode}`, 'success', 2000);
+            }
+          };
+        }
+        if (indicLangSelect) {
+          indicLangSelect.onchange = async (e) => {
+            e.stopPropagation();
+            if (window.go?.main?.SettingsApp?.SetIndicTranscribeLanguage) {
+              await window.go.main.SettingsApp.SetIndicTranscribeLanguage(indicLangSelect.value);
+              showToast(`Indic-Transcribe language set to ${indicLangSelect.options[indicLangSelect.selectedIndex]?.text || indicLangSelect.value}`, 'success', 2000);
             }
           };
         }

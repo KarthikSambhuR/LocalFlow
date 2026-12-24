@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -52,8 +55,14 @@ type MeetingEngine struct {
 	stopping     bool
 	flushCapture func()
 	allSegments  []MeetingSegment
-	micAllAudio  []float32
-	sysAllAudio  []float32
+	micPCMPath   string
+	sysPCMPath   string
+	micPCMFile   *os.File
+	sysPCMFile   *os.File
+	micPCMBuf    *bufio.Writer
+	sysPCMBuf    *bufio.Writer
+	micPCMMu     sync.Mutex
+	sysPCMMu     sync.Mutex
 
 	// Loopback speaker clustering
 	speakerProfiles []SpeakerVoiceProfile
@@ -266,10 +275,22 @@ func (m *MeetingEngine) StartRecording(title string) (string, error) {
 	m.title = title
 	m.startTime = time.Now()
 	m.allSegments = nil
-	m.micAllAudio = nil
-	m.sysAllAudio = nil
 	m.speakerProfiles = nil
 	m.nextSpeakerNum = 2
+
+	cfg := loadConfig()
+	meetingsDir := filepath.Join(getDataDir(cfg), "meetings")
+	_ = os.MkdirAll(meetingsDir, 0755)
+	m.micPCMPath = filepath.Join(meetingsDir, m.meetingID+"_mic.pcm")
+	m.sysPCMPath = filepath.Join(meetingsDir, m.meetingID+"_sys.pcm")
+	if f, fErr := os.Create(m.micPCMPath); fErr == nil {
+		m.micPCMFile = f
+		m.micPCMBuf = bufio.NewWriterSize(f, 65536)
+	}
+	if f, fErr := os.Create(m.sysPCMPath); fErr == nil {
+		m.sysPCMFile = f
+		m.sysPCMBuf = bufio.NewWriterSize(f, 65536)
+	}
 
 	m.segmentQueue = make(chan SpeechSegment, 256)
 	m.workerStop = make(chan struct{})
@@ -291,8 +312,6 @@ func (m *MeetingEngine) StartRecording(title string) (string, error) {
 		return "", fmt.Errorf("failed to init audio context: %w", err)
 	}
 	m.malgoCtx = mctx
-
-	cfg := loadConfig()
 
 	// 1. Setup Microphone Device
 	micConfig := malgo.DefaultDeviceConfig(malgo.Capture)
@@ -319,12 +338,15 @@ func (m *MeetingEngine) StartRecording(title string) (string, error) {
 	const silenceCutoffSamples = 16000 * 600 / 1000
 	const baseEnergyThreshold = 0.0015
 
+	var lastMicLevelEmit time.Time
+	var micEncScratch []byte
 	onMicData := func(pOutput, pInput []byte, frameCount uint32) {
 		if frameCount == 0 || len(pInput) == 0 {
 			return
 		}
 		samples := (*[1 << 30]float32)(unsafe.Pointer(&pInput[0]))[:frameCount]
-		nowMs := time.Since(m.startTime).Milliseconds()
+		now := time.Now()
+		nowMs := now.Sub(m.startTime).Milliseconds()
 
 		// Calculate volume level for UI
 		var sum float32
@@ -332,13 +354,32 @@ func (m *MeetingEngine) StartRecording(title string) (string, error) {
 			sum += s * s
 		}
 		rms := float32(math.Sqrt(float64(sum / float32(len(samples)))))
-		if m.ctx != nil {
+		if m.ctx != nil && now.Sub(lastMicLevelEmit) >= 33*time.Millisecond {
+			lastMicLevelEmit = now
 			wailsRuntime.EventsEmit(m.ctx, "meeting-level-mic", rms*100)
 		}
 
-		m.mutex.Lock()
-		m.micAllAudio = append(m.micAllAudio, samples...)
-		m.mutex.Unlock()
+		// Stream int16 PCM directly to disk buffer instead of holding unbounded float32 in RAM.
+		if m.micPCMBuf != nil {
+			need := len(samples) * 2
+			if cap(micEncScratch) < need {
+				micEncScratch = make([]byte, need)
+			}
+			micEncScratch = micEncScratch[:need]
+			for i, s := range samples {
+				if s > 1.0 {
+					s = 1.0
+				} else if s < -1.0 {
+					s = -1.0
+				}
+				binary.LittleEndian.PutUint16(micEncScratch[i*2:i*2+2], uint16(int16(s*32767.0)))
+			}
+			m.micPCMMu.Lock()
+			if m.micPCMBuf != nil {
+				_, _ = m.micPCMBuf.Write(micEncScratch)
+			}
+			m.micPCMMu.Unlock()
+		}
 
 		m.sysRmsMutex.RLock()
 		activeSysRms := m.recentSysRms
@@ -411,19 +452,23 @@ func (m *MeetingEngine) StartRecording(title string) (string, error) {
 	var sysSpeechStartMs int64 = -1
 	var sysSilenceCount int = 0
 
+	var lastSysLevelEmit time.Time
+	var sysEncScratch []byte
 	onLoopbackData := func(pOutput, pInput []byte, frameCount uint32) {
 		if frameCount == 0 || len(pInput) == 0 {
 			return
 		}
 		samples := (*[1 << 30]float32)(unsafe.Pointer(&pInput[0]))[:frameCount]
-		nowMs := time.Since(m.startTime).Milliseconds()
+		now := time.Now()
+		nowMs := now.Sub(m.startTime).Milliseconds()
 
 		var sum float32
 		for _, s := range samples {
 			sum += s * s
 		}
 		rms := float32(math.Sqrt(float64(sum / float32(len(samples)))))
-		if m.ctx != nil {
+		if m.ctx != nil && now.Sub(lastSysLevelEmit) >= 33*time.Millisecond {
+			lastSysLevelEmit = now
 			wailsRuntime.EventsEmit(m.ctx, "meeting-level-sys", rms*100)
 		}
 
@@ -432,9 +477,27 @@ func (m *MeetingEngine) StartRecording(title string) (string, error) {
 		m.recentSysRms = m.recentSysRms*0.7 + rms*0.3
 		m.sysRmsMutex.Unlock()
 
-		m.mutex.Lock()
-		m.sysAllAudio = append(m.sysAllAudio, samples...)
-		m.mutex.Unlock()
+		// Stream int16 PCM directly to disk buffer instead of holding unbounded float32 in RAM.
+		if m.sysPCMBuf != nil {
+			need := len(samples) * 2
+			if cap(sysEncScratch) < need {
+				sysEncScratch = make([]byte, need)
+			}
+			sysEncScratch = sysEncScratch[:need]
+			for i, s := range samples {
+				if s > 1.0 {
+					s = 1.0
+				} else if s < -1.0 {
+					s = -1.0
+				}
+				binary.LittleEndian.PutUint16(sysEncScratch[i*2:i*2+2], uint16(int16(s*32767.0)))
+			}
+			m.sysPCMMu.Lock()
+			if m.sysPCMBuf != nil {
+				_, _ = m.sysPCMBuf.Write(sysEncScratch)
+			}
+			m.sysPCMMu.Unlock()
+		}
 
 		isSpeech := rms > baseEnergyThreshold
 		// Metadata can arrive a little after the first audio callback. Name the
@@ -620,30 +683,31 @@ func (m *MeetingEngine) StopRecording() (string, error) {
 	close(m.workerStop)
 	<-m.workerDone
 
+	// Flush and close streaming PCM temp files
+	m.micPCMMu.Lock()
+	if m.micPCMBuf != nil {
+		_ = m.micPCMBuf.Flush()
+		m.micPCMBuf = nil
+	}
+	if m.micPCMFile != nil {
+		_ = m.micPCMFile.Close()
+		m.micPCMFile = nil
+	}
+	m.micPCMMu.Unlock()
+
+	m.sysPCMMu.Lock()
+	if m.sysPCMBuf != nil {
+		_ = m.sysPCMBuf.Flush()
+		m.sysPCMBuf = nil
+	}
+	if m.sysPCMFile != nil {
+		_ = m.sysPCMFile.Close()
+		m.sysPCMFile = nil
+	}
+	m.sysPCMMu.Unlock()
+
 	m.mutex.Lock()
 	sort.SliceStable(m.allSegments, func(i, j int) bool { return m.allSegments[i].StartMs < m.allSegments[j].StartMs })
-
-	// Mix audio tracks for playback save
-	maxLen := len(m.micAllAudio)
-	if len(m.sysAllAudio) > maxLen {
-		maxLen = len(m.sysAllAudio)
-	}
-	mixed := make([]float32, maxLen)
-	for i := 0; i < maxLen; i++ {
-		var s float32
-		if i < len(m.micAllAudio) {
-			s += m.micAllAudio[i]
-		}
-		if i < len(m.sysAllAudio) {
-			s += m.sysAllAudio[i]
-		}
-		if s > 1.0 {
-			s = 1.0
-		} else if s < -1.0 {
-			s = -1.0
-		}
-		mixed[i] = s
-	}
 
 	// Build full transcript
 	var sb strings.Builder
@@ -653,10 +717,18 @@ func (m *MeetingEngine) StopRecording() (string, error) {
 		sb.WriteString(fmt.Sprintf("[%02d:%02d] %s: %s\n", minutes, seconds, s.Speaker, s.Text))
 	}
 	fullTranscript := sb.String()
+	micPath, sysPath := m.micPCMPath, m.sysPCMPath
+	m.micPCMPath, m.sysPCMPath = "", ""
 	m.mutex.Unlock()
 
-	// Save mixed WAV
-	audioFilename, _ := saveMeetingWav(meetingID, mixed)
+	// Mix streamed PCM temp files into final WAV in constant memory and clean up temp files
+	audioFilename, _ := mixMeetingPCMToWav(meetingID, micPath, sysPath)
+	if micPath != "" {
+		_ = os.Remove(micPath)
+	}
+	if sysPath != "" {
+		_ = os.Remove(sysPath)
+	}
 
 	// Update DB record
 	_ = UpdateMeetingSummary(meetingID, "", "", fullTranscript, durationSec)
@@ -691,6 +763,104 @@ func (m *MeetingEngine) StopRecording() (string, error) {
 	return meetingID, nil
 }
 
+func mixMeetingPCMToWav(meetingID, micPath, sysPath string) (string, error) {
+	var micSize, sysSize int64
+	if st, err := os.Stat(micPath); err == nil {
+		micSize = st.Size()
+	}
+	if st, err := os.Stat(sysPath); err == nil {
+		sysSize = st.Size()
+	}
+	maxBytes := micSize
+	if sysSize > maxBytes {
+		maxBytes = sysSize
+	}
+	maxBytes &^= 1 // align to int16 sample boundary
+	if maxBytes <= 0 {
+		return "", nil
+	}
+
+	cfg := loadConfig()
+	meetingsDir := filepath.Join(getDataDir(cfg), "meetings")
+	_ = os.MkdirAll(meetingsDir, 0755)
+	baseName := fmt.Sprintf("%s.wav", meetingID)
+	fullPath := filepath.Join(meetingsDir, baseName)
+
+	outFile, err := os.Create(fullPath)
+	if err != nil {
+		return "", err
+	}
+	defer outFile.Close()
+
+	bw := bufio.NewWriterSize(outFile, 65536)
+	writeWavHeaderToWriter(bw, int(maxBytes/2), 16000, 1)
+
+	var micFile, sysFile *os.File
+	if micSize > 0 {
+		micFile, _ = os.Open(micPath)
+		if micFile != nil {
+			defer micFile.Close()
+		}
+	}
+	if sysSize > 0 {
+		sysFile, _ = os.Open(sysPath)
+		if sysFile != nil {
+			defer sysFile.Close()
+		}
+	}
+
+	const chunkBytes = 65536
+	micChunk := make([]byte, chunkBytes)
+	sysChunk := make([]byte, chunkBytes)
+	outChunk := make([]byte, chunkBytes)
+
+	var remaining int64 = maxBytes
+	for remaining > 0 {
+		toRead := chunkBytes
+		if remaining < int64(toRead) {
+			toRead = int(remaining)
+		}
+		var nMic, nSys int
+		if micFile != nil {
+			nMic, _ = io.ReadFull(micFile, micChunk[:toRead])
+		}
+		if sysFile != nil {
+			nSys, _ = io.ReadFull(sysFile, sysChunk[:toRead])
+		}
+		n := nMic
+		if nSys > n {
+			n = nSys
+		}
+		n &^= 1
+		if n == 0 {
+			break
+		}
+		for i := 0; i < n; i += 2 {
+			var sum int32
+			if i+2 <= nMic {
+				sum += int32(int16(binary.LittleEndian.Uint16(micChunk[i : i+2])))
+			}
+			if i+2 <= nSys {
+				sum += int32(int16(binary.LittleEndian.Uint16(sysChunk[i : i+2])))
+			}
+			if sum > 32767 {
+				sum = 32767
+			} else if sum < -32768 {
+				sum = -32768
+			}
+			binary.LittleEndian.PutUint16(outChunk[i:i+2], uint16(int16(sum)))
+		}
+		if _, err := bw.Write(outChunk[:n]); err != nil {
+			return "", err
+		}
+		remaining -= int64(n)
+	}
+	if err := bw.Flush(); err != nil {
+		return "", err
+	}
+	return baseName, nil
+}
+
 func saveMeetingWav(meetingID string, samples []float32) (string, error) {
 	if len(samples) == 0 {
 		return "", nil
@@ -709,33 +879,61 @@ func saveMeetingWav(meetingID string, samples []float32) (string, error) {
 	}
 	defer f.Close()
 
-	// Write standard 16kHz mono WAV
-	writeWavHeader(f, len(samples), 16000, 1)
-	for _, s := range samples {
-		v := int16(s * 32767.0)
-		f.Write([]byte{byte(v), byte(v >> 8)})
+	bw := bufio.NewWriterSize(f, 65536)
+	writeWavHeaderToWriter(bw, len(samples), 16000, 1)
+
+	const chunkSamples = 4096
+	chunk := make([]byte, chunkSamples*2)
+	for offset := 0; offset < len(samples); offset += chunkSamples {
+		end := offset + chunkSamples
+		if end > len(samples) {
+			end = len(samples)
+		}
+		outIdx := 0
+		for _, s := range samples[offset:end] {
+			if s > 1.0 {
+				s = 1.0
+			} else if s < -1.0 {
+				s = -1.0
+			}
+			binary.LittleEndian.PutUint16(chunk[outIdx:outIdx+2], uint16(int16(s*32767.0)))
+			outIdx += 2
+		}
+		if _, err := bw.Write(chunk[:outIdx]); err != nil {
+			return "", err
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		return "", err
 	}
 	return baseName, nil
 }
 
-func writeWavHeader(f *os.File, numSamples int, sampleRate int, numChannels int) {
-	bytesPerSample := 2
-	dataChunkSize := numSamples * bytesPerSample * numChannels
+func writeWavHeaderToWriter(w io.Writer, numSamples int, sampleRate int, numChannels int) {
+	const bytesPerSample = 2
+	dataChunkSize := uint32(numSamples * bytesPerSample * numChannels)
 	fileSize := 36 + dataChunkSize
+	byteRate := uint32(sampleRate * numChannels * bytesPerSample)
+	blockAlign := uint16(numChannels * bytesPerSample)
+	bitsPerSample := uint16(bytesPerSample * 8)
 
-	f.WriteString("RIFF")
-	f.Write([]byte{byte(fileSize), byte(fileSize >> 8), byte(fileSize >> 16), byte(fileSize >> 24)})
-	f.WriteString("WAVEfmt ")
-	f.Write([]byte{16, 0, 0, 0}) // Subchunk1Size
-	f.Write([]byte{1, 0})        // PCM
-	f.Write([]byte{byte(numChannels), 0})
-	f.Write([]byte{byte(sampleRate), byte(sampleRate >> 8), byte(sampleRate >> 16), byte(sampleRate >> 24)})
-	byteRate := sampleRate * numChannels * bytesPerSample
-	f.Write([]byte{byte(byteRate), byte(byteRate >> 8), byte(byteRate >> 16), byte(byteRate >> 24)})
-	blockAlign := numChannels * bytesPerSample
-	f.Write([]byte{byte(blockAlign), 0})
-	bitsPerSample := bytesPerSample * 8
-	f.Write([]byte{byte(bitsPerSample), 0})
-	f.WriteString("data")
-	f.Write([]byte{byte(dataChunkSize), byte(dataChunkSize >> 8), byte(dataChunkSize >> 16), byte(dataChunkSize >> 24)})
+	var hdr [44]byte
+	copy(hdr[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:8], fileSize)
+	copy(hdr[8:12], "WAVE")
+	copy(hdr[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(hdr[16:20], 16)
+	binary.LittleEndian.PutUint16(hdr[20:22], 1)
+	binary.LittleEndian.PutUint16(hdr[22:24], uint16(numChannels))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(hdr[28:32], byteRate)
+	binary.LittleEndian.PutUint16(hdr[32:34], blockAlign)
+	binary.LittleEndian.PutUint16(hdr[34:36], bitsPerSample)
+	copy(hdr[36:40], "data")
+	binary.LittleEndian.PutUint32(hdr[40:44], dataChunkSize)
+	_, _ = w.Write(hdr[:])
+}
+
+func writeWavHeader(f *os.File, numSamples int, sampleRate int, numChannels int) {
+	writeWavHeaderToWriter(f, numSamples, sampleRate, numChannels)
 }

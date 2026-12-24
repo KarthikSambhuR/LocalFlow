@@ -181,7 +181,7 @@ function paintOrbCanvas(canvas, drawSize, frame, tint) {
     canvas.width = targetPx;
     canvas.height = targetPx;
   }
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas._ctx2d || (canvas._ctx2d = canvas.getContext('2d'));
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, drawSize, drawSize);
@@ -201,12 +201,12 @@ function animateFrame() {
   } else if (currentPillStyle === 'bars') {
     for (let i = 0; i < BAR_COUNT; i++) {
       state.currents[i] += (state.targets[i] - state.currents[i]) * LERP;
-      state.bars[i].style.height = `${state.currents[i]}px`;
+      state.bars[i].style.transform = `scaleY(${(state.currents[i] / 22).toFixed(3)})`;
     }
   } else if (currentPillStyle === 'spectrum') {
     for (let i = 0; i < SPECTRUM_COUNT; i++) {
       spectrumCurrents[i] += (spectrumTargets[i] - spectrumCurrents[i]) * 0.38;
-      spectrumBars[i].style.height = `${spectrumCurrents[i]}px`;
+      spectrumBars[i].style.transform = `scaleY(${(spectrumCurrents[i] / 25).toFixed(3)})`;
     }
   } else if (currentPillStyle === 'wave') {
     waveCurrentAmp += (waveTargetAmp - waveCurrentAmp) * 0.28;
@@ -290,7 +290,11 @@ function animateFrame() {
       const morphed = morphOrbFrames(frameA, frameB, t, ORB_DRAW_SIZE);
       paintOrbCanvas(bubbleCanvas, ORB_DRAW_SIZE, morphed, tint);
     }
-    bubbleCanvas.setAttribute('aria-label', state.isProcessing ? 'Solving…' : 'Composing…');
+    const nextLabel = state.isProcessing ? 'Solving…' : 'Composing…';
+    if (bubbleCanvas._lastAriaLabel !== nextLabel) {
+      bubbleCanvas._lastAriaLabel = nextLabel;
+      bubbleCanvas.setAttribute('aria-label', nextLabel);
+    }
 
     if (pendingHide && orbMorph >= 1) {
       pendingHide = false;
@@ -402,29 +406,28 @@ function showLoadingModel() {
 function setVolume(vol) {
   const norm = Math.min(1, Math.max(0, vol / 2.4));
 
-  // Classic 9-bar targets
-  const scaled = Math.min(vol * 9.0, 22);
-  const mid = (BAR_COUNT - 1) / 2;
-  for (let i = 0; i < BAR_COUNT; i++) {
-    const dist = Math.abs(i - mid) / mid;
-    const weight = Math.exp(-2.5 * dist * dist);
-    state.targets[i] = Math.max(4, Math.min(22, scaled * weight + (Math.random() - 0.5) * 2));
+  if (currentPillStyle === 'bars') {
+    const scaled = Math.min(vol * 9.0, 22);
+    const mid = (BAR_COUNT - 1) / 2;
+    for (let i = 0; i < BAR_COUNT; i++) {
+      const dist = Math.abs(i - mid) / mid;
+      const weight = Math.exp(-2.5 * dist * dist);
+      state.targets[i] = Math.max(4, Math.min(22, scaled * weight + (Math.random() - 0.5) * 2));
+    }
+  } else if (currentPillStyle === 'spectrum') {
+    const specMid = (SPECTRUM_COUNT - 1) / 2;
+    const nowPhase = performance.now() * 0.008;
+    for (let i = 0; i < SPECTRUM_COUNT; i++) {
+      const dist = Math.abs(i - specMid) / specMid;
+      const env = Math.exp(-2.8 * dist * dist);
+      const harmonic = 0.55 + 0.45 * Math.abs(Math.sin(i * 0.85 + nowPhase));
+      spectrumTargets[i] = Math.max(3, Math.min(25, 3 + norm * 22 * env * harmonic + Math.random() * 2.5 * env));
+    }
+  } else if (currentPillStyle === 'wave') {
+    waveTargetAmp = Math.max(1.5, Math.min(11.5, 1.5 + norm * 10.5));
+  } else if (currentPillStyle === 'bubble') {
+    bubbleTargetAmp = 0.8 + norm * 4.2;
   }
-
-  // Fine-line 23-bar spectrum targets (symmetric tapered envelope + multi-peak variation)
-  const specMid = (SPECTRUM_COUNT - 1) / 2;
-  for (let i = 0; i < SPECTRUM_COUNT; i++) {
-    const dist = Math.abs(i - specMid) / specMid;
-    const env = Math.exp(-2.8 * dist * dist);
-    const harmonic = 0.55 + 0.45 * Math.abs(Math.sin(i * 0.85 + performance.now() * 0.008));
-    spectrumTargets[i] = Math.max(3, Math.min(25, 3 + norm * 22 * env * harmonic + Math.random() * 2.5 * env));
-  }
-
-  // Smooth sine wave amplitude
-  waveTargetAmp = Math.max(1.5, Math.min(11.5, 1.5 + norm * 10.5));
-
-  // Organic bubble wobble amplitude
-  bubbleTargetAmp = 0.8 + norm * 4.2;
 }
 
 function setupWails() {

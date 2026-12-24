@@ -4,14 +4,53 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 
 	ort "github.com/yalue/onnxruntime_go"
 )
+
+var (
+	onnxInitMu   sync.Mutex
+	onnxInitDone bool
+)
+
+// optimalInferenceThreads returns the ideal CPU thread count for local GEMM/ASR inference,
+// targeting physical cores rather than saturating hyperthreads.
+func optimalInferenceThreads() int {
+	n := runtime.NumCPU()
+	if n >= 16 {
+		t := n / 2
+		if t > 12 {
+			t = 12
+		}
+		return t
+	}
+	if n >= 8 {
+		return n / 2
+	}
+	if n < 2 {
+		return 1
+	}
+	return n
+}
+
+// applyDefaultORTOptions enables full graph optimization and optimal thread counts on an ORT SessionOptions.
+func applyDefaultORTOptions(opts *ort.SessionOptions) {
+	_ = opts.SetGraphOptimizationLevel(ort.GraphOptimizationLevelEnableAll)
+	_ = opts.SetIntraOpNumThreads(optimalInferenceThreads())
+	_ = opts.SetInterOpNumThreads(1)
+}
 
 // InitONNXEnvironment loads onnxruntime.dll and initializes the environment.
 // It searches for the DLL only in known safe locations relative to the
 // executable and working directory to avoid loading a mismatched system DLL.
 func InitONNXEnvironment() error {
+	onnxInitMu.Lock()
+	defer onnxInitMu.Unlock()
+	if onnxInitDone {
+		return nil
+	}
 	var dllPath string
 
 	// 1. Try relative to the executable directory (and its parents for dev mode)
@@ -55,11 +94,18 @@ func InitONNXEnvironment() error {
 		return fmt.Errorf("failed to initialize ONNX Runtime environment: %w", err)
 	}
 
+	onnxInitDone = true
 	fmt.Println("ONNX Runtime environment initialized successfully using:", dllPath)
 	return nil
 }
 
 // DestroyONNXEnvironment cleans up the ONNX environment.
 func DestroyONNXEnvironment() {
+	onnxInitMu.Lock()
+	defer onnxInitMu.Unlock()
+	if !onnxInitDone {
+		return
+	}
 	_ = ort.DestroyEnvironment()
+	onnxInitDone = false
 }

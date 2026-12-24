@@ -72,6 +72,7 @@ func getMeetingWhisperContext(cfg Config, modelName string) *C.struct_whisper_co
 
 	params := C.whisper_context_default_params()
 	params.use_gpu = C.bool(engine == "vulkan")
+	params.flash_attn = C.bool(true)
 	gpuIndex := configureProcessVulkanDevice(engine, cfg.SelectedGPU)
 	params.gpu_device = C.int(gpuIndex)
 
@@ -132,6 +133,22 @@ func transcribeMeetingChunk(samples []float32) (string, string) {
 		meetingModel = "ggml-tiny.en.bin"
 	}
 	meetingBilingual := cfg.MeetingBilingual
+
+	if IsIndicTranscribeActive(meetingModel) && !meetingBilingual {
+		indicDir := ResolveIndicTranscribeModelDir(cfg, meetingModel)
+		if err := LoadIndicTranscribeSessions(indicDir, meetingModel); err == nil {
+			text, err := TranscribeIndicTranscribe(whisperBuf, cfg)
+			if err == nil && text != "" {
+				lang := "multi"
+				if cfg.IndicTranscribeMode == "single" && cfg.IndicTranscribeLanguage != "" {
+					lang = cfg.IndicTranscribeLanguage
+				} else if cfg.IndicTranscribeMode == "code_mixed" {
+					lang = "mixed"
+				}
+				return cleanSoundTags(text), lang
+			}
+		}
+	}
 
 	if IsNeedleWhistleActive(meetingModel) && !meetingBilingual {
 		whistlePath := ResolveWhistleModelPath(cfg)
@@ -254,10 +271,24 @@ func transcribeWhisperWithModel(cfg Config, modelName string, samples []float32,
 	defer meetingWhisperMutex.Unlock()
 
 	wParams := C.whisper_full_default_params(C.WHISPER_SAMPLING_GREEDY)
+	wParams.n_threads = C.int(optimalInferenceThreads())
 	wParams.translate = C.bool(false)
+	wParams.no_timestamps = C.bool(true)
+	wParams.no_context = C.bool(true)
+	wParams.single_segment = C.bool(len(samples) <= 30*16000)
 	wParams.suppress_blank = C.bool(true)
 	wParams.suppress_nst = C.bool(true)
 	wParams.no_speech_thold = C.float(0.7)
+	if len(samples) < 25*16000 {
+		ctxFrames := (len(samples)*1500)/(30*16000) + 128
+		ctxFrames = ((ctxFrames + 63) / 64) * 64
+		if ctxFrames < 256 {
+			ctxFrames = 256
+		}
+		if ctxFrames < 1400 {
+			wParams.audio_ctx = C.int(ctxFrames)
+		}
+	}
 
 	langC := C.CString(lang)
 	defer C.free(unsafe.Pointer(langC))

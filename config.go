@@ -10,36 +10,45 @@ import (
 )
 
 var (
-	configCacheMu      sync.RWMutex
-	cachedConfig       Config
-	cachedConfigPath   string
-	cachedConfigMod    time.Time
-	cachedConfigLoaded bool
+	baseAppDirOnce   sync.Once
+	cachedBaseAppDir string
+
+	configCacheMu        sync.RWMutex
+	cachedConfig         Config
+	cachedConfigPath     string
+	cachedConfigMod      time.Time
+	cachedConfigChecked  time.Time
+	cachedConfigLoaded   bool
 )
 
 func getBaseAppDir() string {
-	exePath, err := os.Executable()
-	if err != nil {
-		return "data"
-	}
-	exeLower := strings.ToLower(exePath)
-	if strings.Contains(exeLower, "temp") || strings.Contains(exeLower, "go-build") {
-		for _, candidate := range []string{
-			filepath.Join("build", "bin", "data"),
-			"data",
-		} {
-			if _, err := os.Stat(filepath.Join(candidate, "localflow_config.json")); err == nil {
-				abs, errAbs := filepath.Abs(candidate)
-				if errAbs == nil {
-					return abs
+	baseAppDirOnce.Do(func() {
+		exePath, err := os.Executable()
+		if err != nil {
+			cachedBaseAppDir = "data"
+			return
+		}
+		exeLower := strings.ToLower(exePath)
+		if strings.Contains(exeLower, "temp") || strings.Contains(exeLower, "go-build") {
+			for _, candidate := range []string{
+				filepath.Join("build", "bin", "data"),
+				"data",
+			} {
+				if _, err := os.Stat(filepath.Join(candidate, "localflow_config.json")); err == nil {
+					if abs, errAbs := filepath.Abs(candidate); errAbs == nil {
+						cachedBaseAppDir = abs
+						return
+					}
+					cachedBaseAppDir = candidate
+					return
 				}
-				return candidate
 			}
 		}
-	}
-	appDir := filepath.Join(filepath.Dir(exePath), "data")
-	_ = os.MkdirAll(appDir, 0755)
-	return appDir
+		appDir := filepath.Join(filepath.Dir(exePath), "data")
+		_ = os.MkdirAll(appDir, 0755)
+		cachedBaseAppDir = appDir
+	})
+	return cachedBaseAppDir
 }
 
 func getConfigPath() string {
@@ -85,6 +94,8 @@ type Config struct {
 	BilingualConformerModel    string  `json:"bilingual_conformer_model"`
 	GemmaAudioLanguage         string  `json:"gemma_audio_language"`
 	GemmaAudioManglish         bool    `json:"gemma_audio_manglish"`
+	IndicTranscribeMode        string  `json:"indic_transcribe_mode"`
+	IndicTranscribeLanguage    string  `json:"indic_transcribe_language"`
 
 	// Meeting-specific model configurations (independent of user dictation settings)
 	MeetingModel               string  `json:"meeting_model"`
@@ -134,6 +145,8 @@ func loadConfig() Config {
 		BilingualConformerModel:    "indicconformer.int8.onnx",
 		GemmaAudioLanguage:         "auto",
 		GemmaAudioManglish:         false,
+		IndicTranscribeMode:        "multilingual",
+		IndicTranscribeLanguage:    "hi",
 		MeetingModel:               "ggml-tiny.en.bin",
 		MeetingBilingual:           false,
 		MeetingLLMModel:            "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
@@ -144,15 +157,25 @@ func loadConfig() Config {
 	}
 
 	newPath := getConfigPath()
+	// Fast path: avoid repeated os.Stat syscalls within 250ms of the last check.
+	configCacheMu.RLock()
+	if cachedConfigLoaded && cachedConfigPath == newPath && time.Since(cachedConfigChecked) < 250*time.Millisecond {
+		cfg := cachedConfig
+		configCacheMu.RUnlock()
+		return cfg
+	}
+	configCacheMu.RUnlock()
+
 	stat, statErr := os.Stat(newPath)
 	if statErr == nil {
-		configCacheMu.RLock()
+		configCacheMu.Lock()
 		if cachedConfigLoaded && cachedConfigPath == newPath && stat.ModTime().Equal(cachedConfigMod) {
+			cachedConfigChecked = time.Now()
 			cfg := cachedConfig
-			configCacheMu.RUnlock()
+			configCacheMu.Unlock()
 			return cfg
 		}
-		configCacheMu.RUnlock()
+		configCacheMu.Unlock()
 	}
 
 	// Migrate legacy config file if present in current directory but not in AppDir
@@ -250,6 +273,7 @@ func loadConfig() Config {
 		cachedConfig = cfg
 		cachedConfigPath = newPath
 		cachedConfigMod = stat.ModTime()
+		cachedConfigChecked = time.Now()
 		cachedConfigLoaded = true
 		configCacheMu.Unlock()
 	}
@@ -308,6 +332,7 @@ func saveConfig(cfg Config) error {
 		cachedConfig = cfg
 		cachedConfigPath = cfgPath
 		cachedConfigMod = stat.ModTime()
+		cachedConfigChecked = time.Now()
 		cachedConfigLoaded = true
 		configCacheMu.Unlock()
 	}

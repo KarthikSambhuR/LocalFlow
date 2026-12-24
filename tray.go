@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	goruntime "runtime"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/getlantern/systray"
@@ -17,6 +18,8 @@ var trayIcon []byte
 
 func (a *App) setupTray() {
 	go func() {
+		// Let Wails finish window/WebView2 startup before registering the Win32 tray icon.
+		time.Sleep(500 * time.Millisecond)
 		// The tray owns a Win32 window and message pump. Keep both on the same
 		// OS thread for the lifetime of systray.Run.
 		goruntime.LockOSThread()
@@ -26,6 +29,7 @@ func (a *App) setupTray() {
 }
 
 func (a *App) onTrayReady() {
+	println("[Tray] System tray ready, setting icon...")
 	systray.SetIcon(trayIcon)
 	systray.SetTitle("LocalFlow")
 	systray.SetTooltip("LocalFlow — Press Ctrl+Win to dictate")

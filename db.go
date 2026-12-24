@@ -5,14 +5,36 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-var dbPath = "localflow.db"
+var (
+	dbPath = "localflow.db"
+	db     *sql.DB
 
-var db *sql.DB
+	dictCacheMu         sync.RWMutex
+	dictWordsCache      []string
+	dictWordsCached     bool
+	translitCache       []WordMapping
+	translitCached      bool
+)
+
+func invalidateDictCache() {
+	dictCacheMu.Lock()
+	dictWordsCached = false
+	dictWordsCache = nil
+	dictCacheMu.Unlock()
+}
+
+func invalidateTranslitCache() {
+	dictCacheMu.Lock()
+	translitCached = false
+	translitCache = nil
+	dictCacheMu.Unlock()
+}
 
 // initDB opens the SQLite database, creates the recordings and analytics tables, and performs migrations.
 func initDB() error {
@@ -201,21 +223,32 @@ func initDB() error {
 	}
 
 	var userVersion int
-	if err := db.QueryRow("PRAGMA user_version;").Scan(&userVersion); err == nil && userVersion < 1 {
-		for _, stmt := range []string{
-			`ALTER TABLE recordings ADD COLUMN word_count INTEGER DEFAULT 0;`,
-			`ALTER TABLE recordings ADD COLUMN transcription_time_us INTEGER DEFAULT 0;`,
-			`ALTER TABLE recordings ADD COLUMN raw_transcription TEXT;`,
-			`ALTER TABLE recordings ADD COLUMN duration_ms INTEGER DEFAULT 0;`,
-			`ALTER TABLE meetings ADD COLUMN short_summary TEXT;`,
-		} {
-			_, _ = db.Exec(stmt)
+	if err := db.QueryRow("PRAGMA user_version;").Scan(&userVersion); err == nil {
+		if userVersion < 1 {
+			for _, stmt := range []string{
+				`ALTER TABLE recordings ADD COLUMN word_count INTEGER DEFAULT 0;`,
+				`ALTER TABLE recordings ADD COLUMN transcription_time_us INTEGER DEFAULT 0;`,
+				`ALTER TABLE recordings ADD COLUMN raw_transcription TEXT;`,
+				`ALTER TABLE recordings ADD COLUMN duration_ms INTEGER DEFAULT 0;`,
+				`ALTER TABLE meetings ADD COLUMN short_summary TEXT;`,
+			} {
+				_, _ = db.Exec(stmt)
+			}
 		}
-		_, _ = db.Exec("PRAGMA user_version = 1;")
+		if userVersion < 2 {
+			for _, idxStmt := range []string{
+				`CREATE INDEX IF NOT EXISTS idx_recordings_timestamp ON recordings(timestamp DESC);`,
+				`CREATE INDEX IF NOT EXISTS idx_analytics_timestamp ON analytics(timestamp DESC);`,
+				`CREATE INDEX IF NOT EXISTS idx_meetings_created_at ON meetings(created_at DESC);`,
+				`CREATE INDEX IF NOT EXISTS idx_meeting_segments_meeting_start ON meeting_segments(meeting_id, start_ms ASC);`,
+			} {
+				_, _ = db.Exec(idxStmt)
+			}
+			_, _ = db.Exec("PRAGMA user_version = 2;")
+			// Perform one-time background migration for legacy records
+			go migrateLegacyWordCounts()
+		}
 	}
-
-	// Perform background migration for legacy records that have empty/0 word_count but non-empty transcription
-	go migrateLegacyWordCounts()
 
 	return nil
 }
@@ -486,6 +519,9 @@ func AddDictionaryWord(word string) error {
 		return nil
 	}
 	_, err := db.Exec("INSERT INTO dictionary (word) VALUES (?) ON CONFLICT(word) DO NOTHING", word)
+	if err == nil {
+		invalidateDictCache()
+	}
 	return err
 }
 
@@ -494,6 +530,9 @@ func DeleteDictionaryWord(word string) error {
 		return sql.ErrConnDone
 	}
 	_, err := db.Exec("DELETE FROM dictionary WHERE word = ?", word)
+	if err == nil {
+		invalidateDictCache()
+	}
 	return err
 }
 
@@ -501,6 +540,14 @@ func GetDictionaryWords() ([]string, error) {
 	if db == nil {
 		return nil, nil
 	}
+	dictCacheMu.RLock()
+	if dictWordsCached {
+		out := append([]string(nil), dictWordsCache...)
+		dictCacheMu.RUnlock()
+		return out, nil
+	}
+	dictCacheMu.RUnlock()
+
 	rows, err := db.Query("SELECT word FROM dictionary ORDER BY id ASC")
 	if err != nil {
 		return nil, err
@@ -514,6 +561,10 @@ func GetDictionaryWords() ([]string, error) {
 			out = append(out, w)
 		}
 	}
+	dictCacheMu.Lock()
+	dictWordsCache = append([]string(nil), out...)
+	dictWordsCached = true
+	dictCacheMu.Unlock()
 	return out, nil
 }
 
@@ -532,6 +583,9 @@ func AddTransliteration(malayalam, translit string) error {
 		return nil
 	}
 	_, err := db.Exec("INSERT INTO transliterations (malayalam, translit) VALUES (?, ?) ON CONFLICT(malayalam) DO UPDATE SET translit = excluded.translit", malayalam, translit)
+	if err == nil {
+		invalidateTranslitCache()
+	}
 	return err
 }
 
@@ -541,6 +595,9 @@ func DeleteTransliteration(malayalam string) error {
 	}
 	malayalam = strings.ToLower(strings.TrimSpace(malayalam))
 	_, err := db.Exec("DELETE FROM transliterations WHERE malayalam = ?", malayalam)
+	if err == nil {
+		invalidateTranslitCache()
+	}
 	return err
 }
 
@@ -548,6 +605,14 @@ func GetTransliterations() ([]WordMapping, error) {
 	if db == nil {
 		return nil, nil
 	}
+	dictCacheMu.RLock()
+	if translitCached {
+		out := append([]WordMapping(nil), translitCache...)
+		dictCacheMu.RUnlock()
+		return out, nil
+	}
+	dictCacheMu.RUnlock()
+
 	rows, err := db.Query("SELECT malayalam, translit FROM transliterations ORDER BY id ASC")
 	if err != nil {
 		return nil, err
@@ -561,6 +626,10 @@ func GetTransliterations() ([]WordMapping, error) {
 			out = append(out, m)
 		}
 	}
+	dictCacheMu.Lock()
+	translitCache = append([]WordMapping(nil), out...)
+	translitCached = true
+	dictCacheMu.Unlock()
 	return out, nil
 }
 
@@ -629,7 +698,10 @@ func GetMeetings() ([]Meeting, error) {
 		return nil, nil
 	}
 	rows, err := db.Query(`
-		SELECT id, title, created_at, duration_seconds, audio_path, summary_markdown, short_summary, full_transcript
+		SELECT id, title, created_at, duration_seconds, audio_path,
+		       SUBSTR(COALESCE(summary_markdown, ''), 1, 320),
+		       COALESCE(short_summary, ''),
+		       SUBSTR(COALESCE(full_transcript, ''), 1, 320)
 		FROM meetings
 		ORDER BY created_at DESC
 	`)

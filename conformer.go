@@ -5,11 +5,121 @@ import (
 	"math"
 	"math/cmplx"
 	"path/filepath"
+	"runtime"
 	"sync"
 
 	sp "github.com/tggo/goSentencePiece"
 	ort "github.com/yalue/onnxruntime_go"
 )
+
+type sparseMelRow struct {
+	start   int
+	weights []float64
+}
+
+func buildSparseMelFB(fb [][]float64) []sparseMelRow {
+	rows := make([]sparseMelRow, len(fb))
+	for m, row := range fb {
+		start := -1
+		end := 0
+		for b, w := range row {
+			if w != 0 {
+				if start == -1 {
+					start = b
+				}
+				end = b + 1
+			}
+		}
+		if start != -1 {
+			wCopy := make([]float64, end-start)
+			copy(wCopy, row[start:end])
+			rows[m] = sparseMelRow{start: start, weights: wCopy}
+		}
+	}
+	return rows
+}
+
+var (
+	fft512Once    sync.Once
+	fft512BitRev  [512]int
+	fft512Cos     [9][256]float64
+	fft512Sin     [9][256]float64
+	conformerDSPOnce sync.Once
+	conformerMelFB   [][]float64
+	conformerSparseFB []sparseMelRow
+	conformerHannWin []float64
+)
+
+func initFFT512Tables() {
+	fft512Once.Do(func() {
+		const n = 512
+		for i, j := 1, 0; i < n; i++ {
+			bit := n >> 1
+			for ; j&bit != 0; bit >>= 1 {
+				j ^= bit
+			}
+			j ^= bit
+			fft512BitRev[i] = j
+		}
+		for stage, size := 0, 2; size <= n; stage, size = stage+1, size<<1 {
+			half := size >> 1
+			step := -2.0 * math.Pi / float64(size)
+			for j := 0; j < half; j++ {
+				angle := step * float64(j)
+				fft512Cos[stage][j] = math.Cos(angle)
+				fft512Sin[stage][j] = math.Sin(angle)
+			}
+		}
+	})
+}
+
+// fft512PowerInPlace computes the 257-bin power spectrum of a 512-point real input
+// in-place using precomputed bit-reversal and twiddle tables with zero heap allocations.
+func fft512PowerInPlace(re, im *[512]float64, powerOut *[257]float64) {
+	initFFT512Tables()
+	for i := 0; i < 512; i++ {
+		j := fft512BitRev[i]
+		if i < j {
+			re[i], re[j] = re[j], re[i]
+			im[i], im[j] = im[j], im[i]
+		}
+	}
+	for stage, size := 0, 2; size <= 512; stage, size = stage+1, size<<1 {
+		half := size >> 1
+		cosT := &fft512Cos[stage]
+		sinT := &fft512Sin[stage]
+		for i := 0; i < 512; i += size {
+			for j := 0; j < half; j++ {
+				wr, wi := cosT[j], sinT[j]
+				idx1 := i + j
+				idx2 := idx1 + half
+				tr := wr*re[idx2] - wi*im[idx2]
+				ti := wr*im[idx2] + wi*re[idx2]
+				re[idx2] = re[idx1] - tr
+				im[idx2] = im[idx1] - ti
+				re[idx1] += tr
+				im[idx1] += ti
+			}
+		}
+	}
+	for b := 0; b < 257; b++ {
+		r := re[b]
+		v := im[b]
+		powerOut[b] = r*r + v*v
+	}
+}
+
+func getConformerDSP() ([][]float64, []sparseMelRow, []float64) {
+	conformerDSPOnce.Do(func() {
+		conformerMelFB = createMelFilterbank()
+		conformerSparseFB = buildSparseMelFB(conformerMelFB)
+		conformerHannWin = make([]float64, 400)
+		for i := 0; i < 400; i++ {
+			conformerHannWin[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/400.0))
+		}
+	})
+	return conformerMelFB, conformerSparseFB, conformerHannWin
+}
 
 var (
 	conformerSession   *ort.DynamicAdvancedSession
@@ -153,82 +263,104 @@ func createMelFilterbank() [][]float64 {
 	return weights
 }
 
-// preprocessFeatures takes a raw waveform and produces a flattened float32 mel spectrogram of shape [1, 80, numFrames]
+// preprocessFeatures takes a raw waveform and produces a flattened float32 mel spectrogram of shape [1, 80, numFrames].
 func preprocessFeatures(waveform []float32, melFilterbank [][]float64, hann []float64) ([]float32, int) {
-	paddedWaveform := reflectPad(waveform, 256)
-	hopLength := 160
-	nFFT := 512
-	numFrames := 0
-	for t := 0; t*hopLength+nFFT <= len(paddedWaveform); t++ {
-		numFrames++
-	}
+	return preprocessFeaturesSparse(waveform, buildSparseMelFB(melFilterbank), hann)
+}
 
+func preprocessFeaturesSparse(waveform []float32, sparseFB []sparseMelRow, hann []float64) ([]float32, int) {
+	paddedWaveform := reflectPad(waveform, 256)
+	const hopLength = 160
+	const nFFT = 512
+	const numMels = 80
+	numFrames := 0
+	if len(paddedWaveform) >= nFFT {
+		numFrames = 1 + (len(paddedWaveform)-nFFT)/hopLength
+	}
 	if numFrames == 0 {
 		return nil, 0
 	}
 
-	powerSpec := make([][]float64, numFrames)
-	for t := 0; t < numFrames; t++ {
-		powerSpec[t] = make([]float64, 257)
-		frame := make([]complex128, nFFT)
-		startIdx := t * hopLength
-		for j := 0; j < nFFT; j++ {
-			var val float64
-			if j >= 56 && j < 456 {
-				val = float64(paddedWaveform[startIdx+j]) * hann[j-56]
+	initFFT512Tables()
+	melEnergies := make([]float64, numMels*numFrames)
+
+	processRange := func(tStart, tEnd int) {
+		var re, im [512]float64
+		var powerSpec [257]float64
+		for t := tStart; t < tEnd; t++ {
+			re = [512]float64{}
+			im = [512]float64{}
+			startIdx := t * hopLength
+			for j := 0; j < 400; j++ {
+				re[56+j] = float64(paddedWaveform[startIdx+56+j]) * hann[j]
 			}
-			frame[j] = complex(val, 0)
-		}
+			fft512PowerInPlace(&re, &im, &powerSpec)
 
-		fftOut := fft(frame)
-
-		for b := 0; b < 257; b++ {
-			r := real(fftOut[b])
-			i := imag(fftOut[b])
-			powerSpec[t][b] = r*r + i*i
+			for c := 0; c < numMels; c++ {
+				sr := sparseFB[c]
+				var sum float64
+				base := sr.start
+				for k, w := range sr.weights {
+					sum += powerSpec[base+k] * w
+				}
+				if sum < 1e-10 {
+					sum = 1e-10
+				}
+				melEnergies[c*numFrames+t] = math.Log(sum)
+			}
 		}
 	}
 
-	numMels := 80
-	melEnergies := make([][]float64, numMels)
-	for c := 0; c < numMels; c++ {
-		melEnergies[c] = make([]float64, numFrames)
-		for t := 0; t < numFrames; t++ {
-			var sum float64
-			for b := 0; b < 257; b++ {
-				sum += powerSpec[t][b] * melFilterbank[c][b]
-			}
-			if sum < 1e-10 {
-				sum = 1e-10
-			}
-			melEnergies[c][t] = math.Log(sum)
+	workers := 1
+	if numFrames >= 256 {
+		workers = runtime.NumCPU()
+		if workers > 6 {
+			workers = 6
 		}
 	}
-
-	for c := 0; c < numMels; c++ {
-		var sum float64
-		for t := 0; t < numFrames; t++ {
-			sum += melEnergies[c][t]
+	if workers <= 1 {
+		processRange(0, numFrames)
+	} else {
+		var wg sync.WaitGroup
+		chunk := (numFrames + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			s := w * chunk
+			e := s + chunk
+			if s >= numFrames {
+				break
+			}
+			if e > numFrames {
+				e = numFrames
+			}
+			wg.Add(1)
+			go func(a, b int) {
+				defer wg.Done()
+				processRange(a, b)
+			}(s, e)
 		}
-		mean := sum / float64(numFrames)
-
-		var sqDiffSum float64
-		for t := 0; t < numFrames; t++ {
-			diff := melEnergies[c][t] - mean
-			sqDiffSum += diff * diff
-		}
-		variance := sqDiffSum / float64(numFrames)
-		std := math.Sqrt(variance)
-
-		for t := 0; t < numFrames; t++ {
-			melEnergies[c][t] = (melEnergies[c][t] - mean) / (std + 1e-5)
-		}
+		wg.Wait()
 	}
 
 	flatMelFeatures := make([]float32, numMels*numFrames)
+	invFrames := 1.0 / float64(numFrames)
 	for c := 0; c < numMels; c++ {
-		for t := 0; t < numFrames; t++ {
-			flatMelFeatures[c*numFrames+t] = float32(melEnergies[c][t])
+		row := melEnergies[c*numFrames : (c+1)*numFrames]
+		var sum float64
+		for _, v := range row {
+			sum += v
+		}
+		mean := sum * invFrames
+
+		var sqDiffSum float64
+		for _, v := range row {
+			diff := v - mean
+			sqDiffSum += diff * diff
+		}
+		invStd := 1.0 / (math.Sqrt(sqDiffSum*invFrames) + 1e-5)
+
+		outRow := flatMelFeatures[c*numFrames : (c+1)*numFrames]
+		for t, v := range row {
+			outRow[t] = float32((v - mean) * invStd)
 		}
 	}
 
@@ -266,6 +398,10 @@ func initOrReuseSessionsLocked(cfg Config) error {
 	}
 	conformerTokenizer = nil
 
+	if err := InitONNXEnvironment(); err != nil {
+		return fmt.Errorf("failed to initialize ONNX Runtime: %w", err)
+	}
+
 	fmt.Printf("Initializing new ONNX Conformer session for %s...\n", activeModel)
 
 	// Create session options
@@ -274,6 +410,7 @@ func initOrReuseSessionsLocked(cfg Config) error {
 		return fmt.Errorf("failed to create session options: %w", err)
 	}
 	defer options.Destroy()
+	applyDefaultORTOptions(options)
 
 	// Try to enable DirectML for GPU acceleration using DXGI adapter index
 	gpuIndex := 0
@@ -336,14 +473,9 @@ func transcribeIndicConformerWithConfig(samples []float32, cfg Config) (string, 
 		return "", err
 	}
 
-	// 1. Preprocess features in Go
-	melFilterbank := createMelFilterbank()
-	hann := make([]float64, 400)
-	for i := 0; i < 400; i++ {
-		hann[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/400.0))
-	}
-
-	flatMelFeatures, numFrames := preprocessFeatures(samples, melFilterbank, hann)
+	// 1. Preprocess features in Go (using cached sparse Mel filterbank & Hann window)
+	_, sparseFB, hann := getConformerDSP()
+	flatMelFeatures, numFrames := preprocessFeaturesSparse(samples, sparseFB, hann)
 	if numFrames == 0 {
 		return "", fmt.Errorf("audio is too short to process")
 	}

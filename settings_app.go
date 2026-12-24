@@ -144,6 +144,12 @@ func ensureSettingsONNX() error {
 
 func refineHistoryText(rawText string, cfg Config, forceLLM bool) (string, error) {
 	dictWords, _ := GetDictionaryWords()
+	if !cfg.PhoneticDictEnabled {
+		dictWords = nil
+	}
+	if isGemmaAudioSTTModel(cfg.ActiveModel) {
+		cfg.LLMActiveModel = "gemma-4-E2B-it-UD-Q4_K_XL.gguf"
+	}
 	if !forceLLM && !cfg.LLMEnabled {
 		if cfg.PhoneticDictEnabled && len(dictWords) > 0 {
 			return ApplyPhoneticDictionary(rawText, dictWords), nil
@@ -163,34 +169,14 @@ func refineHistoryText(rawText string, cfg Config, forceLLM bool) (string, error
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
-	translitMappings, _ := GetTransliterations()
 	isConformer := cfg.ActiveModel == "indicconformer.int8.onnx" || cfg.ActiveModel == "indicconformer.fp32.onnx"
-	isSarvam := cfg.LLMActiveModel == "sarvam-1-Q4_K_M.gguf"
-	isGemma := strings.Contains(strings.ToLower(cfg.LLMActiveModel), "gemma")
-	manglishEnabled := cfg.ManglishEnabled && !isSarvam
-	onlyMalayalam := isConformer && (isGemma || isSarvam) && !manglishEnabled
-	prompt := getSystemPrompt(
-		cfg.LLMRefinementMode,
-		cfg.LLMTone,
-		dictWords,
-		translitMappings,
-		isConformer && manglishEnabled,
-		onlyMalayalam,
-		cfg.ManglishExample1,
-		cfg.ManglishExample2,
-		cfg.ManglishExample3,
-		cfg.ManglishExample4,
-		cfg.ManglishExample5,
-		rawText,
-	)
-
+	rawText = ApplyPhoneticDictionary(rawText, dictWords)
+	words, _ := refinementContext(cfg, AppContextInfo{}, rawText, dictWords)
+	prompt := dictationPrompt(cfg, isConformer, words, rawText)
 	refined, err := refineTextWithLLM(rawText, url, prompt, cfg.LLMEnableThinking)
 	if err != nil {
 		if forceLLM {
 			return "", err
-		}
-		if cfg.PhoneticDictEnabled && len(dictWords) > 0 {
-			return ApplyPhoneticDictionary(rawText, dictWords), nil
 		}
 		return rawText, nil
 	}
@@ -241,19 +227,7 @@ func (s *SettingsApp) RetranscribeRecording(id int) (Recording, error) {
 	}
 
 	cfg := loadConfig()
-	if cfg.InputBoostEnabled && cfg.InputBoostGain > 1.0 {
-		boosted := make([]float32, len(samples))
-		for i, sample := range samples {
-			v := sample * cfg.InputBoostGain
-			if v > 1.0 {
-				v = 1.0
-			} else if v < -1.0 {
-				v = -1.0
-			}
-			boosted[i] = v
-		}
-		samples = boosted
-	}
+	samples = dictationGain(samples, cfg)
 
 	start := time.Now()
 	var rawText string
@@ -268,6 +242,20 @@ func (s *SettingsApp) RetranscribeRecording(id int) (Recording, error) {
 			return Recording{}, err
 		}
 		text, err := TranscribeParakeet(samples)
+		if err != nil {
+			return Recording{}, err
+		}
+		rawText = text
+
+	case IsIndicTranscribeActive(cfg.ActiveModel):
+		if err := ensureSettingsONNX(); err != nil {
+			return Recording{}, fmt.Errorf("ONNX initialization failed: %w", err)
+		}
+		dir := ResolveIndicTranscribeModelDir(cfg, cfg.ActiveModel)
+		if err := LoadIndicTranscribeSessions(dir, cfg.ActiveModel); err != nil {
+			return Recording{}, err
+		}
+		text, err := TranscribeIndicTranscribe(samples, cfg)
 		if err != nil {
 			return Recording{}, err
 		}
@@ -300,7 +288,13 @@ func (s *SettingsApp) RetranscribeRecording(id int) (Recording, error) {
 		rawText = text
 
 	case isGemmaAudioSTTModel(cfg.ActiveModel):
-		return Recording{}, fmt.Errorf("re-transcription from history is not supported for Gemma Direct Audio models; please select a Whisper, Parakeet, Whistle, or Conformer model")
+		cfg.LLMActiveModel = "gemma-4-E2B-it-UD-Q4_K_XL.gguf"
+		words, _ := GetDictionaryWords()
+		text, err := gemmaAudio(samples, cfg, getOrStartLLMServer(cfg), AppContextInfo{}, words)
+		if err != nil {
+			return Recording{}, err
+		}
+		rawText = text
 
 	default:
 		rawText = transcribeWhisperWithModel(cfg, cfg.ActiveModel, samples, "")
@@ -773,6 +767,54 @@ var AvailableModels = []WhisperModelInfo{
 		ModelType:        "whisper",
 	},
 	{
+		ID:               "indic-transcribe-core-q4",
+		Name:             "Indic-Transcribe Core (INT4 ONNX)",
+		Filename:         "indic-transcribe-core-q4",
+		URL:              "https://huggingface.co/kazuto098/indic-transcribe-core-int4-onnx/resolve/main/onnx/encoder.onnx?download=true",
+		SizeMB:           815,
+		SpeedLabel:       "Fast & Compact (INT4 ONNX)",
+		SpeedDescription: "4-bit quantized 1.2B Indic ASR",
+		Description:      "Bodhan AI Indic-Transcribe Core (4-bit ONNX). Fast, compact native-script transcription across 25 Indian languages + English.",
+		Language:         "multilingual",
+		ModelType:        "whisper",
+	},
+	{
+		ID:               "indic-transcribe-core-int8",
+		Name:             "Indic-Transcribe Core (INT8 ONNX)",
+		Filename:         "indic-transcribe-core-int8",
+		URL:              "https://huggingface.co/adidsh/indic-transcribe-core-int8-onnx/resolve/main/model/encoder.onnx?download=true",
+		SizeMB:           1450,
+		SpeedLabel:       "Balanced (INT8 ONNX)",
+		SpeedDescription: "Accurate 8-bit 1.2B Indic ASR",
+		Description:      "Bodhan AI Indic-Transcribe Core (INT8 ONNX). Higher accuracy native-script transcription across 25 Indian languages + English.",
+		Language:         "multilingual",
+		ModelType:        "whisper",
+	},
+	{
+		ID:               "indic-transcribe-flex-int8",
+		Name:             "Indic-Transcribe Flex (INT8 ONNX)",
+		Filename:         "indic-transcribe-flex-int8",
+		URL:              "https://huggingface.co/adidsh/indic-transcribe-flex-int8-onnx/resolve/main/model/encoder.onnx?download=true",
+		SizeMB:           1450,
+		SpeedLabel:       "Balanced (INT8 ONNX)",
+		SpeedDescription: "8-bit quantized 1.2B Flex ASR",
+		Description:      "Bodhan AI Indic-Transcribe Flex (INT8 ONNX). Supports 27 Indian languages with native, mixed-script, and Romanized output.",
+		Language:         "multilingual",
+		ModelType:        "whisper",
+	},
+	{
+		ID:               "indic-transcribe-flex-fp32",
+		Name:             "Indic-Transcribe Flex (FP32 ONNX)",
+		Filename:         "indic-transcribe-flex-fp32",
+		URL:              "https://huggingface.co/iniquitous/indic-transcribe-flex-onnx/resolve/main/encoder.onnx?download=true",
+		SizeMB:           4700,
+		SpeedLabel:       "Accurate (FP32 ONNX)",
+		SpeedDescription: "Full precision 1.2B Flex ASR",
+		Description:      "Bodhan AI Indic-Transcribe Flex (Full FP32 ONNX). Maximum accuracy across 27 Indian languages with native, mixed-script, and Romanized modes.",
+		Language:         "multilingual",
+		ModelType:        "whisper",
+	},
+	{
 		ID:               "smollm2-135m",
 		Name:             "SmolLM2 135M (Refinement)",
 		Filename:         "SmolLM2-135M-Instruct-Q8_0.gguf",
@@ -909,6 +951,8 @@ func (s *SettingsApp) GetModelsList() []ModelStatus {
 		isDownloaded := false
 		if IsParakeetActive(m.ID) {
 			isDownloaded = IsParakeetModelDownloaded(modelsDir, m.ID)
+		} else if IsIndicTranscribeActive(m.ID) {
+			isDownloaded = IsIndicTranscribeModelDownloaded(modelsDir, m.ID)
 		} else if m.ID == "indic-conformer-120m-int8" || m.ID == "indic-conformer-120m-fp32" {
 			tokenizerPath := filepath.Join(modelsDir, "tokenizer.model")
 			modelPathCustom := filepath.Join(modelsDir, m.Filename)
@@ -975,6 +1019,12 @@ func (s *SettingsApp) getModelsDir() string {
 func (s *SettingsApp) ensureModelInDataFolder(filename string) error {
 	modelsDir := s.getModelsDir()
 	targetPath := filepath.Join(modelsDir, filename)
+	if IsIndicTranscribeActive(filename) {
+		if !IsIndicTranscribeModelDownloaded(modelsDir, filename) {
+			return fmt.Errorf("incomplete Indic model %s", filename)
+		}
+		return nil
+	}
 
 	if filename == "indicconformer.int8.onnx" || filename == "indicconformer.fp32.onnx" {
 		tokenizerTarget := filepath.Join(modelsDir, "tokenizer.model")
@@ -1113,6 +1163,98 @@ func (s *SettingsApp) DownloadModel(id string) {
 		modelsDir := s.getModelsDir()
 		_ = os.MkdirAll(modelsDir, 0755)
 
+		if IsIndicTranscribeActive(id) {
+			dirName, files := IndicTranscribeModelFiles(id)
+			targetDir := filepath.Join(modelsDir, dirName)
+			if err := os.MkdirAll(targetDir, 0755); err != nil {
+				wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+				return
+			}
+			var totalApproxBytes int64
+			for _, f := range files {
+				if !f.Optional {
+					totalApproxBytes += f.ApproxMB * 1024 * 1024
+				}
+			}
+			if totalApproxBytes <= 0 {
+				totalApproxBytes = 1024 * 1024
+			}
+			var downloadedSoFar int64
+			for _, f := range files {
+				destPath := filepath.Join(targetDir, f.Filename)
+				if st, err := os.Stat(destPath); err == nil && st.Size() > 0 {
+					if !f.Optional {
+						downloadedSoFar += st.Size()
+					}
+					continue
+				}
+				tmpFile := destPath + ".tmp"
+				resp, err := http.Get(f.URL)
+				if err != nil {
+					if f.Optional {
+						continue
+					}
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+					return
+				}
+				if resp.StatusCode != http.StatusOK {
+					resp.Body.Close()
+					if f.Optional {
+						continue
+					}
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, fmt.Sprintf("HTTP %d downloading %s", resp.StatusCode, f.Filename))
+					return
+				}
+				out, err := os.Create(tmpFile)
+				if err != nil {
+					resp.Body.Close()
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+					return
+				}
+				fileLen := resp.ContentLength
+				if fileLen <= 0 {
+					fileLen = f.ApproxMB * 1024 * 1024
+				}
+				startTime := time.Now()
+				counter := &WriteCounter{
+					ContentLen: uint64(totalApproxBytes),
+					StartTime:  startTime,
+					LastUpdate: startTime,
+					OnProgress: func(percent int, speed float64, eta time.Duration) {
+						overall := int((downloadedSoFar*100)/totalApproxBytes) + (percent*int(fileLen))/int(totalApproxBytes)
+						if overall > 99 {
+							overall = 99
+						}
+						downloadLock.Lock()
+						downloadProgress[id] = overall
+						downloadLock.Unlock()
+						wailsRuntime.EventsEmit(s.ctx, "model-download-progress", id, overall, formatBytes(speed)+"/s", formatDuration(eta))
+					},
+				}
+				_, err = io.Copy(out, io.TeeReader(resp.Body, counter))
+				out.Close()
+				resp.Body.Close()
+				if err != nil {
+					_ = os.Remove(tmpFile)
+					if f.Optional {
+						continue
+					}
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+					return
+				}
+				if err := os.Rename(tmpFile, destPath); err != nil {
+					_ = os.Remove(tmpFile)
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+					return
+				}
+				if !f.Optional {
+					downloadedSoFar += fileLen
+				}
+			}
+			wailsRuntime.EventsEmit(s.ctx, "model-download-complete", id)
+			return
+		}
+
 		if IsParakeetActive(id) {
 			dirName, files := ParakeetModelFiles(id)
 			targetDir := filepath.Join(modelsDir, dirName)
@@ -1159,7 +1301,7 @@ func (s *SettingsApp) DownloadModel(id string) {
 					LastUpdate: startTime,
 					OnProgress: func(percent int, speed float64, eta time.Duration) {
 						// Compute overall percent across all files
-						overall := int((downloadedSoFar * 100) / totalApproxBytes) + (percent*int(fileLen))/int(totalApproxBytes)
+						overall := int((downloadedSoFar*100)/totalApproxBytes) + (percent*int(fileLen))/int(totalApproxBytes)
 						if overall > 99 {
 							overall = 99
 						}
@@ -1388,7 +1530,7 @@ func (s *SettingsApp) DeleteModel(filename string) error {
 	}
 
 	var err error
-	if IsParakeetActive(filename) {
+	if IsParakeetActive(filename) || IsIndicTranscribeActive(filename) {
 		err = os.RemoveAll(pathToDelete)
 	} else {
 		err = os.Remove(pathToDelete)
@@ -1634,6 +1776,26 @@ func (s *SettingsApp) SetGemmaAudioLanguage(language string) {
 func (s *SettingsApp) SetGemmaAudioManglish(enabled bool) {
 	cfg := loadConfig()
 	cfg.GemmaAudioManglish = enabled
+	saveConfig(cfg)
+}
+
+func (s *SettingsApp) SetIndicTranscribeMode(mode string) {
+	cfg := loadConfig()
+	switch mode {
+	case "multilingual", "single", "code_mixed":
+		cfg.IndicTranscribeMode = mode
+	default:
+		cfg.IndicTranscribeMode = "multilingual"
+	}
+	saveConfig(cfg)
+}
+
+func (s *SettingsApp) SetIndicTranscribeLanguage(language string) {
+	cfg := loadConfig()
+	if strings.TrimSpace(language) == "" {
+		language = "hi"
+	}
+	cfg.IndicTranscribeLanguage = language
 	saveConfig(cfg)
 }
 

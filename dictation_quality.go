@@ -1,0 +1,175 @@
+package main
+
+import (
+	"math"
+	"regexp"
+	"strings"
+)
+
+// Cut near a pause in the final five seconds. Keep a short final word
+// together with its neighbours instead of leaving a tiny trailing chunk.
+func speechChunkLength(samples []float32, limit int) int {
+	if len(samples) <= limit {
+		return len(samples)
+	}
+	end := min(limit, len(samples)-16000)
+	best, energy := end, math.Inf(1)
+	for i := end; i >= limit-5*16000; i -= 800 {
+		sum := 0.0
+		for _, v := range samples[i-1200 : i+1200] {
+			sum += float64(v) * float64(v)
+		}
+		if sum < energy {
+			best, energy = i, sum
+		}
+	}
+	return best
+}
+
+// Keep the most headroom possible without hard clipping a boosted waveform.
+func dictationGain(samples []float32, cfg Config) []float32 {
+	if !cfg.InputBoostEnabled || cfg.InputBoostGain <= 1 {
+		return samples
+	}
+	gain := float32(cfg.InputBoostGain)
+	for _, x := range samples {
+		if peak := float32(math.Abs(float64(x))); peak*gain > 1 {
+			gain = 1 / peak
+		}
+	}
+	out := make([]float32, len(samples))
+	for i, x := range samples {
+		out[i] = x * gain
+	}
+	return out
+}
+
+var titleTerm = regexp.MustCompile("[A-Za-z][A-Za-z0-9_-]{2,39}(?:[.][A-Za-z0-9]{1,8})?")
+var distinctiveTerm = regexp.MustCompile("[a-z][A-Z]|[A-Z]{2}|[0-9._-]")
+
+// Pass only plausible identifiers, never the full window title as instructions.
+func appTerms(ctx AppContextInfo) []string {
+	if ctx.Category != "dev" {
+		return nil
+	}
+	var words []string
+	for _, w := range titleTerm.FindAllString(ctx.WindowTitle, 24) {
+		if distinctiveTerm.MatchString(w) {
+			words = append(words, w)
+		}
+		if len(words) == 6 {
+			break
+		}
+	}
+	return words
+}
+
+func recognitionWords(cfg Config, ctx AppContextInfo, personal []string) []string {
+	var terms []string
+	if cfg.AppContextEnabled {
+		terms = appTerms(ctx)
+	}
+	if !cfg.PhoneticDictEnabled {
+		personal = nil
+	}
+	return MergeDictionaryWords(personal, terms)
+}
+
+// Index transcript windows once. Only suggest a domain term when its spelling
+// is present or its pronunciation is close to an uncommon spoken word.
+func domainMatches(text string, ctx AppContextInfo) []string {
+	tokens := strings.Fields(text)
+	exact := map[string]bool{}
+	sounds := map[string][]string{}
+	for i, token := range tokens {
+		n := normalizeAlphaNum(token)
+		if len(n) >= 5 && len(n) <= 48 && !isCommonEnglishWord(n) {
+			key := phoneticKey(n)
+			if key != "" {
+				sounds[key] = append(sounds[key], n)
+			}
+		}
+		for j := i; j < min(len(tokens), i+3); j++ {
+			if j > i {
+				n += normalizeAlphaNum(tokens[j])
+			}
+			if len(n) >= 3 {
+				exact[n] = true
+			}
+		}
+	}
+	var matched, near []string
+	seen := make(map[string]struct{}, 16)
+	checkTerm := func(original, n, pk string, isDist bool) bool {
+		if len(n) < 3 || len(n) > 48 {
+			return false
+		}
+		if _, dup := seen[n]; dup {
+			return false
+		}
+		seen[n] = struct{}{}
+		if exact[n] {
+			if !isCommonEnglishWord(n) || isDist {
+				matched = append(matched, original)
+			}
+		} else if len(n) >= 5 && len(near) < 5 {
+			for _, spoken := range sounds[pk] {
+				if weightedEditDistanceBounded(n, spoken, 1.5) <= 1.5 {
+					near = append(near, original)
+					break
+				}
+			}
+		}
+		return len(matched) >= 10
+	}
+	for _, term := range appTerms(ctx) {
+		n := normalizeAlphaNum(term)
+		if checkTerm(term, n, phoneticKey(n), distinctiveTerm.MatchString(term)) {
+			break
+		}
+	}
+	if len(matched) < 10 {
+		for _, t := range domainIndexedTerms(ctx.Category) {
+			if checkTerm(t.original, t.norm, t.pk, t.distinctive) {
+				break
+			}
+		}
+	}
+	return append(matched, near...)
+}
+
+func refinementContext(cfg Config, ctx AppContextInfo, raw string, personal []string) ([]string, string) {
+	var words []string
+	if cfg.PhoneticDictEnabled {
+		words = relevantSpellings(raw, personal, 12)
+	}
+	if !cfg.AppContextEnabled {
+		return words, ""
+	}
+	hint := promptHintForCategory(ctx.Category, "current window", isBrowserProcess(ctx.ProcessName))
+	terms := domainMatches(raw, ctx)
+	if len(terms) > 0 {
+		hint += "\nPossible domain spellings: " + strings.Join(terms, ", ") + ". Use only for matching speech. Personal spellings take priority."
+	}
+	return words, hint
+}
+
+var protectedDetail = regexp.MustCompile("https?://[^[:space:]]+|[[:alnum:]_.+-]+@[[:alnum:].-]+|[0-9]+(?:[.:/-][0-9]+)*|--[A-Za-z][A-Za-z0-9-]*")
+
+func faithfulRefinement(raw, edited string) bool {
+	if strings.TrimSpace(edited) == "" {
+		return false
+	}
+	a, b := strings.Fields(raw), strings.Fields(edited)
+	if len(b) > 2*len(a)+6 || (len(a) >= 10 && len(b)*2 < len(a)) {
+		return false
+	}
+	details := func(s string) string {
+		parts := protectedDetail.FindAllString(s, -1)
+		for i, p := range parts {
+			parts[i] = strings.TrimRight(p, ".,!?;:)")
+		}
+		return strings.Join(parts, " ")
+	}
+	return details(raw) == details(edited)
+}

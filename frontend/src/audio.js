@@ -58,6 +58,19 @@ export function decodeWavBuffer(arrayBuffer) {
   const numFrames = Math.floor((arrayBuffer.byteLength - pos) / (bytesPerSample * numChannels));
 
   const audioBuf = state.audioCtx.createBuffer(numChannels, numFrames, sampleRate);
+  if (numChannels === 1 && audioFormat === 3 && pos % 4 === 0) {
+    audioBuf.getChannelData(0).set(new Float32Array(arrayBuffer, pos, numFrames));
+    return audioBuf;
+  }
+  if (numChannels === 1 && audioFormat !== 3 && pos % 2 === 0) {
+    const pcm = new Int16Array(arrayBuffer, pos, numFrames);
+    const out = audioBuf.getChannelData(0);
+    const inv = 1 / 32768.0;
+    for (let i = 0; i < numFrames; i++) {
+      out[i] = pcm[i] * inv;
+    }
+    return audioBuf;
+  }
   for (let ch = 0; ch < numChannels; ch++) {
     const out = audioBuf.getChannelData(ch);
     for (let i = 0; i < numFrames; i++) {

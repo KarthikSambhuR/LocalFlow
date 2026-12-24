@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -21,30 +22,63 @@ type domainDictPayload struct {
 	Words map[string][]string `json:"words"`
 }
 
+type indexedDomainTerm struct {
+	original    string
+	norm        string
+	pk          string
+	distinctive bool
+}
+
 var (
-	domainDicts    domainDictPayload
-	domainAppIndex = map[string]string{}
+	domainDictsOnce  sync.Once
+	domainDicts      domainDictPayload
+	domainAppIndex   = map[string]string{}
+	domainTermIndex  = map[string][]indexedDomainTerm{}
 )
 
-func init() {
-	gz, err := gzip.NewReader(bytes.NewReader(domainDictsGZ))
-	if err != nil {
-		return
-	}
-	defer gz.Close()
-	if err := json.NewDecoder(gz).Decode(&domainDicts); err != nil {
-		return
-	}
-	for cat, exes := range domainDicts.Apps {
-		for _, exe := range exes {
-			domainAppIndex[strings.ToLower(strings.TrimSpace(exe))] = cat
+func ensureDomainDictsLoaded() {
+	domainDictsOnce.Do(func() {
+		gz, err := gzip.NewReader(bytes.NewReader(domainDictsGZ))
+		if err != nil {
+			return
 		}
-	}
+		defer gz.Close()
+		if err := json.NewDecoder(gz).Decode(&domainDicts); err != nil {
+			return
+		}
+		for cat, exes := range domainDicts.Apps {
+			for _, exe := range exes {
+				domainAppIndex[strings.ToLower(strings.TrimSpace(exe))] = cat
+			}
+		}
+		for cat, words := range domainDicts.Words {
+			indexed := make([]indexedDomainTerm, 0, len(words))
+			for _, term := range words {
+				n := normalizeAlphaNum(term)
+				if len(n) < 3 || len(n) > 48 {
+					continue
+				}
+				indexed = append(indexed, indexedDomainTerm{
+					original:    term,
+					norm:        n,
+					pk:          phoneticKey(n),
+					distinctive: distinctiveTerm.MatchString(term),
+				})
+			}
+			domainTermIndex[cat] = indexed
+		}
+	})
 }
 
 // DomainDictionaryWords returns the embedded domain-specific vocabulary for a category.
 func DomainDictionaryWords(category string) []string {
+	ensureDomainDictsLoaded()
 	return domainDicts.Words[category]
+}
+
+func domainIndexedTerms(category string) []indexedDomainTerm {
+	ensureDomainDictsLoaded()
+	return domainTermIndex[category]
 }
 
 // MergeDictionaryWords combines user dictionary words (highest priority) with
@@ -207,6 +241,7 @@ func promptHintForCategory(category, appLabel string, isTab bool) string {
 // ClassifyAppContext maps a Windows process name and window title into a
 // refinement context category and LLM system prompt hint.
 func ClassifyAppContext(processName, windowTitle string) AppContextInfo {
+	ensureDomainDictsLoaded()
 	proc := strings.ToLower(strings.TrimSpace(processName))
 	title := strings.TrimSpace(windowTitle)
 	titleLower := strings.ToLower(title)

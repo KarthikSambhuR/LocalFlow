@@ -95,12 +95,30 @@ func listVulkanDevicesFromLlamaServer() ([]string, bool) {
 	return devices, true
 }
 
-// resolveVulkanGPUIndex returns the Vulkan device index matching selectedGPU, or 0.
+func isIntegratedOrSoftwareGPU(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "intel") ||
+		strings.Contains(lower, "microsoft") ||
+		strings.Contains(lower, "llvmpipe") ||
+		strings.Contains(lower, "radeon(tm) graphics") ||
+		strings.Contains(lower, "vega")
+}
+
+// resolveVulkanGPUIndex returns the Vulkan device index matching selectedGPU.
+// When selectedGPU is "" or "Default", it prefers a discrete GPU (NVIDIA/AMD) over an iGPU.
 func resolveVulkanGPUIndex(selectedGPU string) int {
-	if selectedGPU == "" || selectedGPU == "Default" {
+	gpus := GetGPUDevicesList()
+	if len(gpus) == 0 {
 		return 0
 	}
-	gpus := GetGPUDevicesList()
+	if selectedGPU == "" || selectedGPU == "Default" {
+		for i, name := range gpus {
+			if !isIntegratedOrSoftwareGPU(name) {
+				return i
+			}
+		}
+		return 0
+	}
 	for i, name := range gpus {
 		if name == selectedGPU {
 			return i
@@ -127,12 +145,10 @@ func resolveVulkanGPUIndex(selectedGPU string) int {
 // configureProcessVulkanDevice sets GGML_VK_VISIBLE_DEVICES before in-process
 // Whisper Vulkan initialization, returning the gpu_device index to pass to Whisper.
 func configureProcessVulkanDevice(engine, selectedGPU string) int {
-	if engine == "vulkan" && selectedGPU != "" && selectedGPU != "Default" {
+	if engine == "vulkan" {
 		gpuIndex := resolveVulkanGPUIndex(selectedGPU)
 		setEnvBoth("GGML_VK_VISIBLE_DEVICES", strconv.Itoa(gpuIndex))
 		fmt.Printf("[GPU] Configured Vulkan device: %q -> index %d (GGML_VK_VISIBLE_DEVICES=%d)\n", selectedGPU, gpuIndex, gpuIndex)
-		// Return gpuIndex when callers need the explicit device index, or 0 when
-		// GGML_VK_VISIBLE_DEVICES filters the backend list down to a single device.
 		return gpuIndex
 	}
 	unsetEnvBoth("GGML_VK_VISIBLE_DEVICES")
@@ -172,10 +188,9 @@ func normalizeGPUName(s string) string {
 
 // resolveDirectMLDeviceIndex maps a Vulkan-selected GPU name to its DXGI adapter
 // index for ONNX Runtime DirectML, because DXGI ordering can differ from Vulkan.
+// When selectedGPU is "" or "Default", it picks the hardware adapter with the most dedicated VRAM.
 func resolveDirectMLDeviceIndex(selectedGPU string) int {
-	if selectedGPU == "" || selectedGPU == "Default" {
-		return 0
-	}
+	autoDiscrete := selectedGPU == "" || selectedGPU == "Default"
 
 	iidFactory1 := dxgiGUID{
 		Data1: 0x770aae78,
@@ -196,6 +211,8 @@ func resolveDirectMLDeviceIndex(selectedGPU string) int {
 
 	targetNorm := normalizeGPUName(selectedGPU)
 	fallbackIdx := -1
+	bestVRAMIdx := 0
+	var bestVRAM uint64
 
 	for idx := uint32(0); ; idx++ {
 		var adapter *comObject
@@ -227,6 +244,14 @@ func resolveDirectMLDeviceIndex(selectedGPU string) int {
 			continue
 		}
 
+		if autoDiscrete {
+			if desc.DedicatedVideoMemory > bestVRAM {
+				bestVRAM = desc.DedicatedVideoMemory
+				bestVRAMIdx = int(idx)
+			}
+			continue
+		}
+
 		name := strings.TrimSpace(syscall.UTF16ToString(desc.Description[:]))
 		if strings.EqualFold(name, strings.TrimSpace(selectedGPU)) {
 			return int(idx)
@@ -239,6 +264,9 @@ func resolveDirectMLDeviceIndex(selectedGPU string) int {
 		}
 	}
 
+	if autoDiscrete {
+		return bestVRAMIdx
+	}
 	if fallbackIdx >= 0 {
 		return fallbackIdx
 	}

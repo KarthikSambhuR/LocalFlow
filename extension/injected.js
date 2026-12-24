@@ -77,18 +77,34 @@
     return true;
   }
 
+  const tileCache = new WeakMap();
+  let domStructureDirty = true;
+  let cachedMeetTiles = [];
+  if (typeof MutationObserver !== 'undefined' && document.body) {
+    const mo = new MutationObserver(() => { domStructureDirty = true; });
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+
   function findParticipantTile(el) {
     if (!el) return null;
+    if (tileCache.has(el)) {
+      const cached = tileCache.get(el);
+      if (cached && cached.isConnected) return cached;
+    }
     const explicit = el.closest?.(
       '[data-participant-id], [data-requested-participant-id], [data-allocation-index], div[role="listitem"], div[role="region"]'
     );
-    if (explicit) return explicit;
+    if (explicit) {
+      tileCache.set(el, explicit);
+      return explicit;
+    }
 
     // Walk up from name badge to find the video tile container box
     let curr = el.parentElement;
     for (let i = 0; i < 7 && curr && curr !== document.body; i++) {
       const rect = curr.getBoundingClientRect?.();
       if (rect && rect.width >= 120 && rect.height >= 80 && rect.width < window.innerWidth * 0.98) {
+        tileCache.set(el, curr);
         return curr;
       }
       curr = curr.parentElement;
@@ -343,22 +359,23 @@
     const globalAudioVol = getGlobalAudioEnergy();
 
     if (platform === 'google_meet') {
-      const candidateTiles = new Set();
-
-      // 1. Standard participant containers
-      document.querySelectorAll(
-        '[data-participant-id], [data-requested-participant-id], [data-allocation-index], div[role="listitem"]'
-      ).forEach(el => candidateTiles.add(el));
-
-      // 2. Fallback when Contributors panel is closed: find all name badges on stage tiles (.notranslate, [jsname="W297wb"], [data-self-name])
-      document.querySelectorAll('[data-self-name], [jsname="W297wb"], .notranslate').forEach(badge => {
-        if (badge.closest('button, [role="button"], i, .google-material-icons')) return;
-        const name = cleanName(badge.getAttribute('data-self-name') || badge.textContent);
-        if (isValidName(name)) {
-          const tile = findParticipantTile(badge);
-          if (tile) candidateTiles.add(tile);
-        }
-      });
+      if (domStructureDirty || cachedMeetTiles.length === 0) {
+        domStructureDirty = false;
+        const tileSet = new Set();
+        document.querySelectorAll(
+          '[data-participant-id], [data-requested-participant-id], [data-allocation-index], div[role="listitem"]'
+        ).forEach(el => tileSet.add(el));
+        document.querySelectorAll('[data-self-name], [jsname="W297wb"], .notranslate').forEach(badge => {
+          if (badge.closest('button, [role="button"], i, .google-material-icons')) return;
+          const name = cleanName(badge.getAttribute('data-self-name') || badge.textContent);
+          if (isValidName(name)) {
+            const tile = findParticipantTile(badge);
+            if (tile) tileSet.add(tile);
+          }
+        });
+        cachedMeetTiles = Array.from(tileSet);
+      }
+      const candidateTiles = cachedMeetTiles.filter(t => t && t.isConnected);
 
       const unmutedList = [];
 

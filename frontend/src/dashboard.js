@@ -85,6 +85,7 @@ let cachedRecords = [];
 let cachedStats = null;
 let homeSearchBound = false;
 let cardMenuGlobalBound = false;
+let yearDropdownDocClickBound = false;
 
 function closeAllCardMenus() {
   document.querySelectorAll('.card-menu.open').forEach(menu => {
@@ -116,15 +117,19 @@ export async function loadDashboard(targetSection) {
   const searchInput = document.getElementById('homeSearchInput');
   if (searchInput && !homeSearchBound) {
     homeSearchBound = true;
+    let searchDebounceTimer = null;
     searchInput.addEventListener('input', () => {
-      const q = searchInput.value.trim().toLowerCase();
-      const filtered = q
-        ? cachedRecords.filter(r =>
-            (r.transcription || '').toLowerCase().includes(q) ||
-            (r.raw_transcription || '').toLowerCase().includes(q)
-          )
-        : cachedRecords;
-      renderHome(filtered, cachedStats, q);
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        const q = searchInput.value.trim().toLowerCase();
+        const filtered = q
+          ? cachedRecords.filter(r =>
+              (r.transcription || '').toLowerCase().includes(q) ||
+              (r.raw_transcription || '').toLowerCase().includes(q)
+            )
+          : cachedRecords;
+        renderHome(filtered, cachedStats, q);
+      }, 120);
     });
   }
 
@@ -247,6 +252,14 @@ export function updateGlobalToggleUI(animate = true) {
   historyList.classList.toggle('show-raw', mode === 'raw');
   historyList.classList.toggle('show-refined', mode === 'refined');
   historyList.classList.toggle('show-diff', mode === 'diff');
+
+  // Hydrate lazy O(N*M) word diffs only when Diff view is actually selected
+  if (mode === 'diff') {
+    historyList.querySelectorAll('.transcript-diff-text[data-diff-pending="1"]').forEach(el => {
+      el.innerHTML = generateDiffHtml(el.dataset.raw || '', el.dataset.final || '');
+      el.removeAttribute('data-diff-pending');
+    });
+  }
 }
 
 export function setupGlobalToggle() {
@@ -333,7 +346,9 @@ export function renderHome(records, stats, searchQuery = '') {
 
     let displayFinal = escapeHtml(finalText);
     let displayRaw = escapeHtml(rawText);
-    let displayDiff = generateDiffHtml(rawText, finalText);
+    const isDiffMode = (state.globalViewMode || 'refined') === 'diff';
+    let displayDiff = isDiffMode ? generateDiffHtml(rawText, finalText) : '';
+    const diffPending = !isDiffMode && Boolean(rawText || finalText);
 
     if (!displayFinal) {
       displayFinal = r.word_count > 0
@@ -345,7 +360,7 @@ export function renderHome(records, stats, searchQuery = '') {
         ? '<span style="opacity: 0.4; font-style: italic;">Transcription cleaned (expired)</span>'
         : '<span style="opacity: 0.4; font-style: italic;">No speech detected</span>';
     }
-    if (!displayDiff) {
+    if (!displayDiff && !diffPending) {
       displayDiff = r.word_count > 0
         ? '<span style="opacity: 0.4; font-style: italic;">Transcription cleaned (expired)</span>'
         : '<span style="opacity: 0.4; font-style: italic;">No speech detected</span>';
@@ -402,6 +417,14 @@ export function renderHome(records, stats, searchQuery = '') {
     `;
 
     const cardCenter = row.querySelector('.card-center');
+    if (diffPending) {
+      const diffEl = row.querySelector('.transcript-diff-text');
+      if (diffEl) {
+        diffEl.setAttribute('data-diff-pending', '1');
+        diffEl.dataset.raw = rawText;
+        diffEl.dataset.final = finalText;
+      }
+    }
     const cardControls = row.querySelector('.card-controls');
     const originalControlsHtml = cardControls.innerHTML;
     const originalTranscriptHtml = cardCenter.innerHTML;
@@ -713,10 +736,14 @@ export function renderInsights(stats) {
       });
     });
 
-    // Close dropdown on click outside
-    document.addEventListener('click', () => {
-      dropdown.classList.remove('open');
-    });
+    // Close dropdown on click outside (bind once to prevent listener leak)
+    if (!yearDropdownDocClickBound) {
+      yearDropdownDocClickBound = true;
+      document.addEventListener('click', () => {
+        const dd = document.getElementById('yearDropdown');
+        if (dd) dd.classList.remove('open');
+      });
+    }
   }
 
   // Setup Custom Instant Tooltip for Calendar Cells

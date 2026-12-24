@@ -91,11 +91,9 @@ func main() {
 	if launchHome {
 		startDetachedHomeWindow()
 	}
-	if err := InitONNXEnvironment(); err != nil {
-		println("Warning: ONNX Runtime initialization failed:", err.Error())
-	} else {
-		defer DestroyONNXEnvironment()
-	}
+	// ONNX Runtime is lazy-initialized on first Conformer/Parakeet/Indic-Transcribe load
+	// so Whisper/Whistle users don't pay for loading onnxruntime.dll at startup.
+	defer DestroyONNXEnvironment()
 	runPillOverlay(checkMutex)
 }
 
@@ -120,8 +118,8 @@ func runPillOverlay(checkMutex bool) {
 
 	err := wails.Run(&options.App{
 		Title:             "LocalFlow Pill Overlay",
-		Width:             1920,
-		Height:            1080,
+		Width:             600,
+		Height:            240,
 		Frameless:         true,
 		AlwaysOnTop:       true,
 		HideWindowOnClose: true,

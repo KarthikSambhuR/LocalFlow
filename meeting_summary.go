@@ -142,7 +142,9 @@ Structure your response with:
 
 	reader := bufio.NewReader(resp.Body)
 	var fullContent strings.Builder
+	var deltaBuf strings.Builder
 	tokenCount := 0
+	lastEmit := time.Now()
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -167,6 +169,7 @@ Structure your response with:
 					content := chunk.Choices[0].Delta.Content
 					if content != "" {
 						fullContent.WriteString(content)
+						deltaBuf.WriteString(content)
 						tokenCount++
 
 						// Refresh busy file periodically so long inference doesn't expire
@@ -174,18 +177,29 @@ Structure your response with:
 							touchMeetingLLMBusy()
 						}
 
-						// Emit partial content to UI for live streaming render
+						// Emit token deltas (not full accumulated string) at ~12 Hz to avoid O(N^2) IPC.
 						ctx := GetMeetingEngine().ctx
-						if ctx != nil && tokenCount%5 == 0 {
+						if ctx != nil && (tokenCount%8 == 0 || time.Since(lastEmit) >= 80*time.Millisecond) {
+							lastEmit = time.Now()
 							wailsRuntime.EventsEmit(ctx, "meeting-summary-token", map[string]interface{}{
-								"meeting_id":      meetingID,
-								"token_count":     tokenCount,
-								"partial_content": fullContent.String(),
+								"meeting_id":  meetingID,
+								"token_count": tokenCount,
+								"delta":       deltaBuf.String(),
 							})
+							deltaBuf.Reset()
 						}
 					}
 				}
 			}
+		}
+	}
+	if deltaBuf.Len() > 0 {
+		if ctx := GetMeetingEngine().ctx; ctx != nil {
+			wailsRuntime.EventsEmit(ctx, "meeting-summary-token", map[string]interface{}{
+				"meeting_id":  meetingID,
+				"token_count": tokenCount,
+				"delta":       deltaBuf.String(),
+			})
 		}
 	}
 

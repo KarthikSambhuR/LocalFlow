@@ -6,76 +6,171 @@ import (
 	"compress/gzip"
 	_ "embed"
 	"fmt"
+	"hash/fnv"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 //go:embed english_words_20k.txt.gz
 var englishWordsGZ []byte
 
-// commonEnglishWords guards against blindly overwriting valid common English words
-// (e.g. "shampoo", "comment", "commit") during non-LLM fuzzy replacement.
-var commonEnglishWords = func() map[string]struct{} {
-	m := make(map[string]struct{}, 20000)
-	gz, err := gzip.NewReader(bytes.NewReader(englishWordsGZ))
-	if err != nil {
-		return m
-	}
-	defer gz.Close()
+var (
+	commonEnglishOnce  sync.Once
+	commonEnglishWords map[string]struct{}
+)
 
-	scanner := bufio.NewScanner(gz)
-	for scanner.Scan() {
-		w := strings.TrimSpace(scanner.Text())
-		if w != "" {
-			m[w] = struct{}{}
+func getCommonEnglishWords() map[string]struct{} {
+	commonEnglishOnce.Do(func() {
+		m := make(map[string]struct{}, 20000)
+		gz, err := gzip.NewReader(bytes.NewReader(englishWordsGZ))
+		if err == nil {
+			defer gz.Close()
+			scanner := bufio.NewScanner(gz)
+			for scanner.Scan() {
+				w := strings.TrimSpace(scanner.Text())
+				if w != "" {
+					m[w] = struct{}{}
+				}
+			}
 		}
-	}
-	return m
-}()
+		commonEnglishWords = m
+	})
+	return commonEnglishWords
+}
 
 // phoneticKey computes a Metaphone-inspired signature that equates common
 // Whisper voiced/unvoiced and aspirated consonant swaps (p/b, t/d, k/g, sh/s).
+// Single-pass stack-allocated implementation avoiding 15+ intermediate string allocations.
 func phoneticKey(word string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(word) {
-		if r >= 'a' && r <= 'z' {
-			b.WriteRune(r)
+	if word == "" {
+		return ""
+	}
+	var alphaBuf [64]byte
+	alpha := alphaBuf[:0]
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c >= 'a' && c <= 'z' {
+			alpha = append(alpha, c)
 		}
 	}
-	s := b.String()
-	if s == "" {
+	if len(alpha) == 0 {
 		return ""
 	}
 
-	replacements := []struct{ old, new string }{
-		{"kn", "n"},
-		{"gn", "n"},
-		{"wr", "r"},
-		{"wh", "w"},
-		{"ph", "f"},
-		{"gh", "g"},
-		{"qu", "kw"},
-		{"ck", "g"},
-		{"bh", "b"},
-		{"dh", "d"},
-		{"th", "d"},
-		{"kh", "g"},
-		{"sh", "s"},
-		{"ch", "c"},
-		{"zh", "s"},
-	}
-	for _, rep := range replacements {
-		s = strings.ReplaceAll(s, rep.old, rep.new)
+	// Apply digraph replacements in a single forward pass.
+	var digBuf [64]byte
+	dig := digBuf[:0]
+	for i := 0; i < len(alpha); i++ {
+		c := alpha[i]
+		if i+1 < len(alpha) {
+			n := alpha[i+1]
+			switch c {
+			case 'k':
+				if n == 'n' {
+					dig = append(dig, 'n')
+					i++
+					continue
+				}
+				if n == 'h' {
+					dig = append(dig, 'g')
+					i++
+					continue
+				}
+			case 'g':
+				if n == 'n' {
+					dig = append(dig, 'n')
+					i++
+					continue
+				}
+				if n == 'h' {
+					dig = append(dig, 'g')
+					i++
+					continue
+				}
+			case 'w':
+				if n == 'r' {
+					dig = append(dig, 'r')
+					i++
+					continue
+				}
+				if n == 'h' {
+					dig = append(dig, 'w')
+					i++
+					continue
+				}
+			case 'p':
+				if n == 'h' {
+					dig = append(dig, 'f')
+					i++
+					continue
+				}
+			case 'q':
+				if n == 'u' {
+					dig = append(dig, 'k', 'w')
+					i++
+					continue
+				}
+			case 'c':
+				if n == 'k' {
+					dig = append(dig, 'g')
+					i++
+					continue
+				}
+				if n == 'h' {
+					dig = append(dig, 'c')
+					i++
+					continue
+				}
+			case 'b':
+				if n == 'h' {
+					dig = append(dig, 'b')
+					i++
+					continue
+				}
+			case 'd':
+				if n == 'h' {
+					dig = append(dig, 'd')
+					i++
+					continue
+				}
+			case 't':
+				if n == 'h' {
+					dig = append(dig, 'd')
+					i++
+					continue
+				}
+			case 's':
+				if n == 'h' {
+					dig = append(dig, 's')
+					i++
+					continue
+				}
+			case 'z':
+				if n == 'h' {
+					dig = append(dig, 's')
+					i++
+					continue
+				}
+			}
+		}
+		dig = append(dig, c)
 	}
 
-	var out strings.Builder
-	runes := []rune(s)
-	var prev rune
-	for i, r := range runes {
+	var outBuf [64]byte
+	out := outBuf[:0]
+	var prev byte
+	for i := 0; i < len(dig); i++ {
+		r := dig[i]
 		switch r {
 		case 'c':
-			if i+1 < len(runes) && (runes[i+1] == 'e' || runes[i+1] == 'i' || runes[i+1] == 'y') {
+			if i+1 < len(dig) && (dig[i+1] == 'e' || dig[i+1] == 'i' || dig[i+1] == 'y') {
 				r = 's'
 			} else {
 				r = 'g'
@@ -92,7 +187,7 @@ func phoneticKey(word string) string {
 			r = 'w'
 		case 'x':
 			if prev != 'g' {
-				out.WriteRune('g')
+				out = append(out, 'g')
 			}
 			r = 's'
 		}
@@ -104,10 +199,10 @@ func phoneticKey(word string) string {
 		if r == prev {
 			continue
 		}
-		out.WriteRune(r)
+		out = append(out, r)
 		prev = r
 	}
-	return out.String()
+	return string(out)
 }
 
 func isVowel(r rune) bool {
@@ -137,8 +232,15 @@ func consonantGroup(r rune) rune {
 }
 
 func weightedEditDistance(a, b string) float64 {
-	ra := []rune(strings.ToLower(a))
-	rb := []rune(strings.ToLower(b))
+	return weightedEditDistanceBounded(a, b, 1e9)
+}
+
+// weightedEditDistanceBounded computes weighted edit distance with stack-allocated
+// DP rows and early termination if the minimum possible distance exceeds maxDist.
+func weightedEditDistanceBounded(a, b string, maxDist float64) float64 {
+	var raBuf, rbBuf [64]rune
+	ra := appendLowerRunes(raBuf[:0], a)
+	rb := appendLowerRunes(rbBuf[:0], b)
 	la, lb := len(ra), len(rb)
 	if la == 0 {
 		return float64(lb)
@@ -146,52 +248,93 @@ func weightedEditDistance(a, b string) float64 {
 	if lb == 0 {
 		return float64(la)
 	}
+	diff := la - lb
+	if diff < 0 {
+		diff = -diff
+	}
+	if float64(diff)*0.35 > maxDist {
+		return maxDist + 1.0
+	}
 
-	prev := make([]float64, lb+1)
-	curr := make([]float64, lb+1)
+	var prevArr, currArr [65]float64
+	var prev, curr []float64
+	if lb < len(prevArr) {
+		prev = prevArr[:lb+1]
+		curr = currArr[:lb+1]
+	} else {
+		prev = make([]float64, lb+1)
+		curr = make([]float64, lb+1)
+	}
 	for j := 0; j <= lb; j++ {
 		prev[j] = float64(j)
 	}
 	for i := 1; i <= la; i++ {
+		ai := ra[i-1]
 		delCost := 1.0
-		if ra[i-1] == 'h' || isVowel(ra[i-1]) {
+		if ai == 'h' || isVowel(ai) {
 			delCost = 0.35
 		}
 		curr[0] = prev[0] + delCost
+		rowMin := curr[0]
+		aiVowel := isVowel(ai)
+		aiGroup := consonantGroup(ai)
 		for j := 1; j <= lb; j++ {
+			bj := rb[j-1]
 			insCost := 1.0
-			if rb[j-1] == 'h' || isVowel(rb[j-1]) {
+			if bj == 'h' || isVowel(bj) {
 				insCost = 0.35
 			}
 			subCost := 1.0
-			if ra[i-1] == rb[j-1] {
+			if ai == bj {
 				subCost = 0
-			} else if isVowel(ra[i-1]) && isVowel(rb[j-1]) {
+			} else if aiVowel && isVowel(bj) {
 				subCost = 0.25
-			} else if consonantGroup(ra[i-1]) == consonantGroup(rb[j-1]) {
+			} else if aiGroup == consonantGroup(bj) {
 				subCost = 0.25
 			}
 
-			del := prev[j] + delCost
-			ins := curr[j-1] + insCost
-			sub := prev[j-1] + subCost
-			m := del
-			if ins < m {
+			m := prev[j] + delCost
+			if ins := curr[j-1] + insCost; ins < m {
 				m = ins
 			}
-			if sub < m {
+			if sub := prev[j-1] + subCost; sub < m {
 				m = sub
 			}
 			curr[j] = m
+			if m < rowMin {
+				rowMin = m
+			}
+		}
+		if rowMin > maxDist {
+			return maxDist + 1.0
 		}
 		prev, curr = curr, prev
 	}
 	return prev[lb]
 }
 
+func appendLowerRunes(dst []rune, s string) []rune {
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			dst = append(dst, rune(c))
+			i++
+		} else {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			dst = append(dst, unicode.ToLower(r))
+			i += sz
+		}
+	}
+	return dst
+}
+
 func editDistance(a, b string) int {
-	ra := []rune(strings.ToLower(a))
-	rb := []rune(strings.ToLower(b))
+	var raBuf, rbBuf [64]rune
+	ra := appendLowerRunes(raBuf[:0], a)
+	rb := appendLowerRunes(rbBuf[:0], b)
 	la, lb := len(ra), len(rb)
 	if la == 0 {
 		return lb
@@ -200,26 +343,31 @@ func editDistance(a, b string) int {
 		return la
 	}
 
-	prev := make([]int, lb+1)
-	curr := make([]int, lb+1)
+	var prevArr, currArr [65]int
+	var prev, curr []int
+	if lb < len(prevArr) {
+		prev = prevArr[:lb+1]
+		curr = currArr[:lb+1]
+	} else {
+		prev = make([]int, lb+1)
+		curr = make([]int, lb+1)
+	}
 	for j := 0; j <= lb; j++ {
 		prev[j] = j
 	}
 	for i := 1; i <= la; i++ {
 		curr[0] = i
+		ai := ra[i-1]
 		for j := 1; j <= lb; j++ {
 			cost := 1
-			if ra[i-1] == rb[j-1] {
+			if ai == rb[j-1] {
 				cost = 0
 			}
-			del := prev[j] + 1
-			ins := curr[j-1] + 1
-			sub := prev[j-1] + cost
-			m := del
-			if ins < m {
+			m := prev[j] + 1
+			if ins := curr[j-1] + 1; ins < m {
 				m = ins
 			}
-			if sub < m {
+			if sub := prev[j-1] + cost; sub < m {
 				m = sub
 			}
 			curr[j] = m
@@ -229,8 +377,63 @@ func editDistance(a, b string) int {
 	return prev[lb]
 }
 
+func editDistanceAtMost1(a, b string) bool {
+	if a == b {
+		return true
+	}
+	la, lb := len(a), len(b)
+	if la-lb > 1 || lb-la > 1 {
+		return false
+	}
+	// phoneticKey outputs are pure lowercase ASCII bytes
+	i, j, edits := 0, 0, 0
+	for i < la && j < lb {
+		if a[i] == b[j] {
+			i++
+			j++
+			continue
+		}
+		edits++
+		if edits > 1 {
+			return false
+		}
+		if la > lb {
+			i++
+		} else if lb > la {
+			j++
+		} else {
+			i++
+			j++
+		}
+	}
+	if i < la || j < lb {
+		edits++
+	}
+	return edits <= 1
+}
+
 func normalizeAlphaNum(s string) string {
+	// Fast path for ASCII strings (99%+ of English/tech terms)
+	var buf [64]byte
+	out := buf[:0]
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			out = append(out, c+'a'-'A')
+		} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			out = append(out, c)
+		}
+	}
+	if ascii {
+		return string(out)
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for _, r := range strings.ToLower(s) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
@@ -243,15 +446,88 @@ func normalizeAlphaNum(s string) string {
 // like "R" into a name (e.g. "Shambhoor" -> "shambho", "Sambwar" -> "samb", "shampooer" -> "shampoo").
 func stripMergedSuffix(norm string) []string {
 	out := []string{norm}
-	if len([]rune(norm)) < 6 {
+	if utf8.RuneCountInString(norm) < 6 {
 		return out
 	}
 	for _, suf := range []string{"war", "art", "er", "or", "ar", "ur"} {
 		if strings.HasSuffix(norm, suf) && len(norm)-len(suf) >= 4 {
-			out = append(out, strings.TrimSuffix(norm, suf))
+			out = append(out, norm[:len(norm)-len(suf)])
 		}
 	}
 	return out
+}
+
+type spokenVariant struct {
+	text    string
+	runeLen int
+	pk      string
+	isRoot  bool
+}
+
+func buildSpokenVariants(ns string) []spokenVariant {
+	variants := stripMergedSuffix(ns)
+	out := make([]spokenVariant, len(variants))
+	for i, v := range variants {
+		out[i] = spokenVariant{
+			text:    v,
+			runeLen: utf8.RuneCountInString(v),
+			pk:      phoneticKey(v),
+			isRoot:  v == ns,
+		}
+	}
+	return out
+}
+
+func wordSimilarityFast(ns string, variants []spokenVariant, nc, pkC string, ncLen int, minThreshold float64) float64 {
+	if ns == "" || nc == "" {
+		return 0
+	}
+	if ns == nc {
+		return 1.5
+	}
+
+	bestSim := 0.0
+	for _, v := range variants {
+		maxLen := v.runeLen
+		if ncLen > maxLen {
+			maxLen = ncLen
+		}
+		if maxLen == 0 {
+			continue
+		}
+
+		// Compute phonetic bonus upfront (cheap O(len) vs O(len^2) DP)
+		bonus := 0.0
+		if !v.isRoot {
+			bonus -= 0.05
+		}
+		if v.pk != "" && v.pk == pkC {
+			bonus += 0.35
+		} else if v.pk != "" && pkC != "" && maxLen >= 4 && editDistanceAtMost1(v.pk, pkC) {
+			bonus += 0.18
+		}
+
+		// Upper bound on sim: 1.0 + bonus - wDist/maxLen >= minThreshold
+		// => wDist <= (1.0 + bonus - minThreshold) * maxLen
+		target := minThreshold
+		if bestSim > target {
+			target = bestSim
+		}
+		maxAllowedDist := (1.0 + bonus - target) * float64(maxLen)
+		if maxAllowedDist < 0 {
+			continue
+		}
+
+		wDist := weightedEditDistanceBounded(v.text, nc, maxAllowedDist)
+		if wDist > maxAllowedDist {
+			continue
+		}
+		sim := 1.0 - wDist/float64(maxLen) + bonus
+		if sim > bestSim {
+			bestSim = sim
+		}
+	}
+	return bestSim
 }
 
 func wordSimilarity(spoken, candidate string) float64 {
@@ -263,31 +539,8 @@ func wordSimilarity(spoken, candidate string) float64 {
 	if ns == nc {
 		return 1.5
 	}
-
-	bestSim := 0.0
-	for _, variant := range stripMergedSuffix(ns) {
-		maxLen := len([]rune(variant))
-		if lc := len([]rune(nc)); lc > maxLen {
-			maxLen = lc
-		}
-		wDist := weightedEditDistance(variant, nc)
-		sim := 1.0 - wDist/float64(maxLen)
-		if variant != ns {
-			sim -= 0.05 // slight preference for unstripped match
-		}
-
-		pkS := phoneticKey(variant)
-		pkC := phoneticKey(nc)
-		if pkS != "" && pkS == pkC {
-			sim += 0.35
-		} else if pkS != "" && pkC != "" && editDistance(pkS, pkC) <= 1 && maxLen >= 4 {
-			sim += 0.18
-		}
-		if sim > bestSim {
-			bestSim = sim
-		}
-	}
-	return bestSim
+	variants := buildSpokenVariants(ns)
+	return wordSimilarityFast(ns, variants, nc, phoneticKey(nc), utf8.RuneCountInString(nc), 0)
 }
 
 type dictEntry struct {
@@ -299,8 +552,73 @@ type dictEntry struct {
 	isSubEntry bool
 }
 
+type dictIndex struct {
+	entries      []dictEntry
+	exactAll     map[string]dictEntry
+	exactPrimary map[string]dictEntry
+	maxWords     int
+}
+
+var (
+	dictIndexMu   sync.RWMutex
+	dictIndexHash uint64
+	dictIndexLen  int
+	dictIndexVal  *dictIndex
+)
+
+func hashDictWords(words []string) uint64 {
+	h := fnv.New64a()
+	for _, w := range words {
+		_, _ = h.Write([]byte(w))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
+}
+
+func getDictIndex(dictWords []string) *dictIndex {
+	if len(dictWords) == 0 {
+		return &dictIndex{maxWords: 2}
+	}
+	h := hashDictWords(dictWords)
+	dictIndexMu.RLock()
+	if dictIndexVal != nil && dictIndexLen == len(dictWords) && dictIndexHash == h {
+		idx := dictIndexVal
+		dictIndexMu.RUnlock()
+		return idx
+	}
+	dictIndexMu.RUnlock()
+
+	entries, maxWords := buildDictEntries(dictWords)
+	exactAll := make(map[string]dictEntry, len(entries))
+	exactPrimary := make(map[string]dictEntry, len(entries))
+	for _, e := range entries {
+		if _, exists := exactAll[e.norm]; !exists {
+			exactAll[e.norm] = e
+		}
+		if !e.isSubEntry {
+			if _, exists := exactPrimary[e.norm]; !exists {
+				exactPrimary[e.norm] = e
+			}
+		}
+	}
+	idx := &dictIndex{
+		entries:      entries,
+		exactAll:     exactAll,
+		exactPrimary: exactPrimary,
+		maxWords:     maxWords,
+	}
+
+	dictIndexMu.Lock()
+	dictIndexHash = h
+	dictIndexLen = len(dictWords)
+	dictIndexVal = idx
+	dictIndexMu.Unlock()
+	return idx
+}
+
 func buildDictEntries(dictWords []string) (entries []dictEntry, maxWords int) {
-	seen := make(map[string]struct{})
+	seen := make(map[string]struct{}, len(dictWords))
+	entries = make([]dictEntry, 0, len(dictWords))
 	addEntry := func(word string, isSub bool) {
 		w := strings.TrimSpace(word)
 		if w == "" {
@@ -322,7 +640,7 @@ func buildDictEntries(dictWords []string) (entries []dictEntry, maxWords int) {
 			original:   w,
 			norm:       norm,
 			pk:         phoneticKey(norm),
-			runeLen:    len([]rune(norm)),
+			runeLen:    utf8.RuneCountInString(norm),
 			wordCount:  wc,
 			isSubEntry: isSub,
 		})
@@ -339,7 +657,7 @@ func buildDictEntries(dictWords []string) (entries []dictEntry, maxWords int) {
 			continue
 		}
 		for _, p := range parts {
-			if len([]rune(normalizeAlphaNum(p))) >= 4 {
+			if utf8.RuneCountInString(normalizeAlphaNum(p)) >= 4 {
 				addEntry(p, true)
 			}
 		}
@@ -383,9 +701,21 @@ func SelectRelevantDictionaryWords(text string, dictWords []string, maxCandidate
 	if maxCandidates <= 0 || len(dictWords) <= maxCandidates {
 		return dictWords
 	}
+	return relevantSpellings(text, dictWords, maxCandidates)
+}
 
+func relevantSpellings(text string, dictWords []string, maxCandidates int) []string {
 	rawTokens := strings.Fields(text)
-	var windows []string
+	if len(rawTokens) == 0 || len(dictWords) == 0 {
+		return nil
+	}
+
+	type windowPrep struct {
+		norm     string
+		variants []spokenVariant
+	}
+	seenWin := make(map[string]struct{}, len(rawTokens)*2)
+	windows := make([]windowPrep, 0, len(rawTokens)*2)
 	for i := range rawTokens {
 		joined := ""
 		for span := 0; span < 3 && i+span < len(rawTokens); span++ {
@@ -394,9 +724,17 @@ func SelectRelevantDictionaryWords(text string, dictWords []string, maxCandidate
 				break
 			}
 			joined += clean
-			windows = append(windows, joined)
+			if _, ok := seenWin[joined]; !ok {
+				seenWin[joined] = struct{}{}
+				windows = append(windows, windowPrep{
+					norm:     joined,
+					variants: buildSpokenVariants(joined),
+				})
+			}
 		}
 	}
+
+	idx := getDictIndex(dictWords)
 
 	type scored struct {
 		word  string
@@ -404,18 +742,42 @@ func SelectRelevantDictionaryWords(text string, dictWords []string, maxCandidate
 		idx   int
 	}
 	var results []scored
-	for idx, dw := range dictWords {
+	for i, dw := range dictWords {
 		dwTrim := strings.TrimSpace(dw)
 		if dwTrim == "" {
 			continue
 		}
+		norm := normalizeAlphaNum(dwTrim)
+		if norm == "" {
+			continue
+		}
+		var pk string
+		var ncLen int
+		if e, ok := idx.exactAll[norm]; ok {
+			pk = e.pk
+			ncLen = e.runeLen
+		} else {
+			pk = phoneticKey(norm)
+			ncLen = utf8.RuneCountInString(norm)
+		}
+
 		best := 0.0
-		for _, w := range windows {
-			if s := wordSimilarity(w, dwTrim); s > best {
-				best = s
+		if _, exact := seenWin[norm]; exact {
+			best = 1.5
+		} else {
+			for _, w := range windows {
+				minThresh := 0.70
+				if best > minThresh {
+					minThresh = best
+				}
+				if s := wordSimilarityFast(w.norm, w.variants, norm, pk, ncLen, minThresh); s > best {
+					best = s
+				}
 			}
 		}
-		results = append(results, scored{word: dwTrim, score: best, idx: idx})
+		if best >= 0.70 {
+			results = append(results, scored{word: dwTrim, score: best, idx: i})
+		}
 	}
 
 	sort.SliceStable(results, func(i, j int) bool {
@@ -425,14 +787,13 @@ func SelectRelevantDictionaryWords(text string, dictWords []string, maxCandidate
 		return results[i].idx < results[j].idx
 	})
 
-	var selected []string
-	for _, r := range results {
-		if len(selected) >= maxCandidates {
-			break
-		}
-		if r.score >= 0.45 || len(selected) < 5 {
-			selected = append(selected, r.word)
-		}
+	limit := maxCandidates
+	if len(results) < limit {
+		limit = len(results)
+	}
+	selected := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		selected[i] = results[i].word
 	}
 	return selected
 }
@@ -448,36 +809,37 @@ func FindPhoneticHints(text string, dictWords []string, maxHints int) []Phonetic
 	if strings.TrimSpace(text) == "" || len(dictWords) == 0 || maxHints <= 0 {
 		return nil
 	}
-	entries, _ := buildDictEntries(dictWords)
-	if len(entries) == 0 {
+	idx := getDictIndex(dictWords)
+	if len(idx.entries) == 0 {
 		return nil
 	}
 
 	tokens := strings.Fields(text)
-	seenSpoken := make(map[string]struct{})
+	seenSpoken := make(map[string]struct{}, len(tokens))
 	var hints []PhoneticHint
 
 	for _, tok := range tokens {
 		_, core, _ := splitPunctuation(tok)
 		norm := normalizeAlphaNum(core)
-		if len([]rune(norm)) < 4 {
+		if utf8.RuneCountInString(norm) < 4 {
 			continue
 		}
 		if _, ok := seenSpoken[norm]; ok {
 			continue
 		}
+		// O(1) exact dictionary match check
+		if _, exact := idx.exactAll[norm]; exact {
+			continue
+		}
 
+		variants := buildSpokenVariants(norm)
 		bestWord := ""
 		bestScore := 0.72
-		for _, e := range entries {
-			if e.norm == norm {
-				bestWord = ""
-				break
-			}
+		for _, e := range idx.entries {
 			if e.runeLen < 4 {
 				continue
 			}
-			sim := wordSimilarity(norm, e.norm)
+			sim := wordSimilarityFast(norm, variants, e.norm, e.pk, e.runeLen, bestScore)
 			if sim > bestScore {
 				bestScore = sim
 				bestWord = e.original
@@ -500,9 +862,11 @@ func FormatDictionaryLLMInstruction(text string, dictWords []string) string {
 	if len(dictWords) == 0 {
 		return ""
 	}
-	relevant := SelectRelevantDictionaryWords(text, dictWords, 18)
-	base := fmt.Sprintf("\nHere is a list of custom vocabulary and spelling preferences (names, technical jargon, acronyms) that the user frequently dictates: %s. Prefer using these words when correcting phonetic or spelling errors, and do not treat them as spelling mistakes.", strings.Join(relevant, ", "))
-
+	relevant := relevantSpellings(text, dictWords, 18)
+	base := ""
+	if len(relevant) > 0 {
+		base = "\nPersonal spellings, only for matching speech: " + strings.Join(relevant, ", ") + ". Never insert unrelated terms."
+	}
 	hints := FindPhoneticHints(text, dictWords, 6)
 	if len(hints) > 0 {
 		var parts []string
@@ -515,40 +879,86 @@ func FormatDictionaryLLMInstruction(text string, dictWords []string) string {
 }
 
 func splitPunctuation(token string) (prefix, core, suffix string) {
-	runes := []rune(token)
 	start := 0
-	for start < len(runes) && !unicode.IsLetter(runes[start]) && !unicode.IsDigit(runes[start]) {
-		start++
+	for start < len(token) {
+		r, sz := utf8.DecodeRuneInString(token[start:])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			break
+		}
+		start += sz
 	}
-	end := len(runes)
-	for end > start && !unicode.IsLetter(runes[end-1]) && !unicode.IsDigit(runes[end-1]) {
-		end--
+	end := len(token)
+	for end > start {
+		r, sz := utf8.DecodeLastRuneInString(token[start:end])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			break
+		}
+		end -= sz
 	}
-	return string(runes[:start]), string(runes[start:end]), string(runes[end:])
+	return token[:start], token[start:end], token[end:]
 }
 
 func isCommonEnglishWord(norm string) bool {
-	_, ok := commonEnglishWords[norm]
+	_, ok := getCommonEnglishWords()[norm]
 	return ok
 }
 
 // ApplyExactDictionaryPolish runs after LLM refinement to preserve exact
 // dictionary casing and 2-4 word joined brand names (e.g. "Local flow" -> "LocalFlow").
 func ApplyExactDictionaryPolish(text string, dictWords []string) string {
-	if strings.TrimSpace(text) == "" || len(dictWords) == 0 {
+	if len(dictWords) == 0 {
 		return text
 	}
-	entries, maxWords := buildDictEntries(dictWords)
-	if len(entries) == 0 {
+	idx := getDictIndex(dictWords)
+	if len(idx.entries) == 0 {
 		return text
 	}
+	return mapDictionaryLinesIdx(text, idx, polishExactLineIdx)
+}
 
+// Keep URLs, code identifiers, flags and numeric tokens out of fuzzy matching.
+var dictionaryBarrier = regexp.MustCompile("\\S*(?:[0-9@_/\\\\]|--|[.][[:alnum:]]|[a-z][A-Z])\\S*|[\\t]+| {2,}")
+
+// Never join paragraphs or interpret a phrase across a hard line break.
+func mapDictionaryLinesIdx(text string, idx *dictIndex, transform func(string, *dictIndex) string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var result strings.Builder
+		last := 0
+		for _, bounds := range dictionaryBarrier.FindAllStringIndex(trimmed, -1) {
+			part := trimmed[last:bounds[0]]
+			core := strings.TrimSpace(part)
+			if core != "" {
+				part = strings.Replace(part, core, transform(core, idx), 1)
+			}
+			result.WriteString(part)
+			result.WriteString(trimmed[bounds[0]:bounds[1]])
+			last = bounds[1]
+		}
+		part := trimmed[last:]
+		if core := strings.TrimSpace(part); core != "" {
+			part = strings.Replace(part, core, transform(core, idx), 1)
+		}
+		result.WriteString(part)
+		lines[i] = strings.Replace(line, trimmed, result.String(), 1)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func polishExactLineIdx(text string, idx *dictIndex) string {
+	if strings.TrimSpace(text) == "" || len(idx.entries) == 0 {
+		return text
+	}
 	tokens := strings.Fields(text)
 	out := make([]string, 0, len(tokens))
 
 	for i := 0; i < len(tokens); i++ {
 		matchedSpan := false
-		for span := maxWords; span >= 2; span-- {
+		for span := idx.maxWords; span >= 2; span-- {
 			if i+span > len(tokens) {
 				continue
 			}
@@ -571,15 +981,10 @@ func ApplyExactDictionaryPolish(text string, dictWords []string) string {
 			if !validSpan {
 				continue
 			}
-			for _, e := range entries {
-				if !e.isSubEntry && e.norm == joined {
-					out = append(out, pFirst+e.original+lastSuffix)
-					i += span - 1
-					matchedSpan = true
-					break
-				}
-			}
-			if matchedSpan {
+			if e, ok := idx.exactPrimary[joined]; ok {
+				out = append(out, pFirst+e.original+lastSuffix)
+				i += span - 1
+				matchedSpan = true
 				break
 			}
 		}
@@ -590,15 +995,8 @@ func ApplyExactDictionaryPolish(text string, dictWords []string) string {
 		prefix, core, suffix := splitPunctuation(tokens[i])
 		if core != "" {
 			norm := normalizeAlphaNum(core)
-			replaced := false
-			for _, e := range entries {
-				if e.norm == norm {
-					out = append(out, prefix+e.original+suffix)
-					replaced = true
-					break
-				}
-			}
-			if replaced {
+			if e, ok := idx.exactAll[norm]; ok {
+				out = append(out, prefix+e.original+suffix)
 				continue
 			}
 		}
@@ -608,16 +1006,22 @@ func ApplyExactDictionaryPolish(text string, dictWords []string) string {
 }
 
 // ApplyPhoneticDictionary applies safe, fast phonetic & fuzzy dictionary
-// corrections to raw transcription output (used when LLM refinement is off).
+// corrections before optional LLM refinement.
 // Supports N-word phrases, merged suffixes, weighted phonetic distance, and
 // common-English-word protection.
 func ApplyPhoneticDictionary(text string, dictWords []string) string {
-	if strings.TrimSpace(text) == "" || len(dictWords) == 0 {
+	if len(dictWords) == 0 {
 		return text
 	}
+	idx := getDictIndex(dictWords)
+	if len(idx.entries) == 0 {
+		return text
+	}
+	return mapDictionaryLinesIdx(text, idx, polishPhoneticLineIdx)
+}
 
-	entries, maxWords := buildDictEntries(dictWords)
-	if len(entries) == 0 {
+func polishPhoneticLineIdx(text string, idx *dictIndex) string {
+	if strings.TrimSpace(text) == "" || len(idx.entries) == 0 {
 		return text
 	}
 
@@ -627,7 +1031,7 @@ func ApplyPhoneticDictionary(text string, dictWords []string) string {
 	for i := 0; i < len(tokens); i++ {
 		// 1. Check N-word windows (from maxWords down to 2)
 		matchedSpan := false
-		for span := maxWords; span >= 2; span-- {
+		for span := idx.maxWords; span >= 2; span-- {
 			if i+span > len(tokens) {
 				continue
 			}
@@ -651,25 +1055,34 @@ func ApplyPhoneticDictionary(text string, dictWords []string) string {
 				continue
 			}
 
-			jLen := len([]rune(joined))
-			pkJoined := phoneticKey(joined)
-			for _, e := range entries {
-				if e.isSubEntry {
-					continue
-				}
-				if e.norm == joined {
-					out = append(out, pFirst+e.original+lastSuffix)
-					i += span - 1
-					matchedSpan = true
-					break
-				}
-				if jLen >= 6 && (e.wordCount >= 2 || span == 2) {
-					wDist := weightedEditDistance(joined, e.norm)
-					if (pkJoined != "" && pkJoined == e.pk && wDist <= 2.5) || wDist <= 1.5 {
-						out = append(out, pFirst+e.original+lastSuffix)
-						i += span - 1
-						matchedSpan = true
-						break
+			// O(1) exact primary match
+			if e, ok := idx.exactPrimary[joined]; ok {
+				out = append(out, pFirst+e.original+lastSuffix)
+				i += span - 1
+				matchedSpan = true
+				break
+			}
+
+			jLen := utf8.RuneCountInString(joined)
+			if jLen >= 6 {
+				pkJoined := phoneticKey(joined)
+				for _, e := range idx.entries {
+					if e.isSubEntry {
+						continue
+					}
+					if e.wordCount >= 2 || span == 2 {
+						phoneticHit := pkJoined != "" && pkJoined == e.pk
+						maxDist := 1.5
+						if phoneticHit {
+							maxDist = 2.5
+						}
+						wDist := weightedEditDistanceBounded(joined, e.norm, maxDist)
+						if wDist <= maxDist {
+							out = append(out, pFirst+e.original+lastSuffix)
+							i += span - 1
+							matchedSpan = true
+							break
+						}
 					}
 				}
 			}
@@ -689,33 +1102,44 @@ func ApplyPhoneticDictionary(text string, dictWords []string) string {
 		}
 
 		normCore := normalizeAlphaNum(core)
-		coreLen := len([]rune(normCore))
-		commonWord := isCommonEnglishWord(normCore)
+		// O(1) exact normalized match -> always enforce dictionary casing
+		if e, ok := idx.exactAll[normCore]; ok {
+			out = append(out, prefix+e.original+suffix)
+			continue
+		}
 
+		coreLen := utf8.RuneCountInString(normCore)
+		if coreLen <= 3 || isCommonEnglishWord(normCore) {
+			out = append(out, tokens[i])
+			continue
+		}
+
+		variants := buildSpokenVariants(normCore)
 		bestWord := ""
 		bestScore := 0.0
 
-		for _, e := range entries {
-			// Exact normalized match -> always enforce dictionary casing
-			if normCore == e.norm {
-				bestWord = e.original
-				bestScore = 2.0
-				break
-			}
-			// Guard common English words & short words from blind fuzzy overwrite
-			if commonWord || coreLen <= 3 || e.runeLen <= 3 {
+		for _, e := range idx.entries {
+			if e.runeLen <= 3 {
 				continue
 			}
+			for _, v := range variants {
+				phoneticMatch := v.pk != "" && v.pk == e.pk
+				nearPhonetic := !phoneticMatch && v.pk != "" && e.pk != "" && editDistanceAtMost1(v.pk, e.pk)
 
-			for _, variant := range stripMergedSuffix(normCore) {
-				vLen := len([]rune(variant))
-				pkVar := phoneticKey(variant)
-				wDist := weightedEditDistance(variant, e.norm)
-				phoneticMatch := pkVar != "" && pkVar == e.pk
-				nearPhonetic := pkVar != "" && e.pk != "" && editDistance(pkVar, e.pk) <= 1
+				maxDist := 0.0
+				if phoneticMatch {
+					maxDist = 2.2
+				} else if nearPhonetic && v.runeLen >= 5 {
+					maxDist = 1.8
+				} else if v.runeLen >= 5 {
+					maxDist = 1.2
+				} else {
+					continue
+				}
 
-				if (phoneticMatch && wDist <= 2.2) || (nearPhonetic && vLen >= 5 && wDist <= 1.8) || (vLen >= 5 && wDist <= 1.2) {
-					score := wordSimilarity(normCore, e.norm)
+				wDist := weightedEditDistanceBounded(v.text, e.norm, maxDist)
+				if wDist <= maxDist {
+					score := wordSimilarityFast(normCore, variants, e.norm, e.pk, e.runeLen, bestScore)
 					if score > bestScore {
 						bestScore = score
 						bestWord = e.original

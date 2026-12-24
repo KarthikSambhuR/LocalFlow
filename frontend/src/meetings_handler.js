@@ -230,10 +230,12 @@ export async function setupMeetingsTab() {
           sttModels.forEach(m => {
             const isEn = m.filename.includes('.en.');
             const isIndic = m.filename.includes('indicconformer');
+            const isIndicTranscribe = m.filename.includes('indic-transcribe');
             const isWhistle = m.filename.includes('whistle');
             let badge = 'Multilingual';
             if (isEn) badge = 'English';
             else if (isIndic) badge = 'Malayalam';
+            else if (isIndicTranscribe) badge = 'Indic';
             else if (isWhistle) badge = 'Whistle';
             modelList.push({ val: m.filename, name: m.name, badge: badge });
           });
@@ -1002,12 +1004,22 @@ export async function setupMeetingsTab() {
       }
     });
 
-    // Live streaming tokens from local model
+    // Live streaming tokens from local model (accumulates incremental deltas to avoid O(N^2) IPC)
+    const streamingSummaryBuffers = new Map();
+    let summaryRenderRaf = null;
     window.runtime.EventsOff('meeting-summary-token');
     window.runtime.EventsOn('meeting-summary-token', (data) => {
+      if (!data || !data.meeting_id) return;
+      let partial;
+      if (typeof data.delta === 'string') {
+        partial = (streamingSummaryBuffers.get(data.meeting_id) || '') + data.delta;
+        streamingSummaryBuffers.set(data.meeting_id, partial);
+      } else {
+        partial = data.partial_content || '';
+        streamingSummaryBuffers.set(data.meeting_id, partial);
+      }
       if (activeDetailMeetingID !== data.meeting_id || !summaryContent) return;
 
-      const partial = data.partial_content || '';
       if (!partial || partial.trim().length < 20) {
         summaryContent.innerHTML = `<div class="summary-placeholder">
           <div class="summary-placeholder-icon">
@@ -1019,14 +1031,22 @@ export async function setupMeetingsTab() {
         return;
       }
 
-      const html = renderFullMarkdown(partial);
-      summaryContent.innerHTML = `
-        <div class="markdown-article-card streaming">
-          ${html}
-          <span class="stream-cursor"></span>
-        </div>
-      `;
-      summaryContent.scrollTop = summaryContent.scrollHeight;
+      if (!summaryRenderRaf) {
+        const targetId = data.meeting_id;
+        summaryRenderRaf = requestAnimationFrame(() => {
+          summaryRenderRaf = null;
+          if (activeDetailMeetingID !== targetId || !summaryContent) return;
+          const latest = streamingSummaryBuffers.get(targetId) || '';
+          const html = renderFullMarkdown(latest);
+          summaryContent.innerHTML = `
+            <div class="markdown-article-card streaming">
+              ${html}
+              <span class="stream-cursor"></span>
+            </div>
+          `;
+          summaryContent.scrollTop = summaryContent.scrollHeight;
+        });
+      }
     });
 
     // Summary completed in background
@@ -1035,6 +1055,7 @@ export async function setupMeetingsTab() {
       const id = data.id || data.meeting_id;
       if (id) {
         generatingMeetingIDs.delete(id);
+        streamingSummaryBuffers.delete(id);
       }
       loadPastMeetings();
 
