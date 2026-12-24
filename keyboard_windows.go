@@ -24,6 +24,7 @@ type shortcutState struct {
 	held            map[uint16]time.Time
 	suppressed      map[uint16]bool
 	active, blocked bool
+	winNeedsMask    bool
 }
 
 func (s *shortcutState) configure(cfg keyboardShortcutConfig) bool {
@@ -32,7 +33,7 @@ func (s *shortcutState) configure(cfg keyboardShortcutConfig) bool {
 	}
 	cancel := s.active
 	s.cfg = cfg
-	s.active, s.blocked = false, false
+	s.active, s.blocked, s.winNeedsMask = false, false, false
 	s.held = make(map[uint16]time.Time)
 	// Still consume the matching release if settings changed mid-Copilot.
 	if s.suppressed == nil {
@@ -106,10 +107,23 @@ func (s *shortcutState) handle(k uint16, down bool, now time.Time) (d keyDecisio
 		}
 	}
 	active := chord && !s.blocked
+	if s.blocked {
+		// Another non-hotkey key was pressed (e.g. Ctrl+Win+D); it already masked Win.
+		s.winNeedsMask = false
+	}
+	if active && s.down(vkLWin) {
+		s.winNeedsMask = true
+	}
 	d.changed = active != s.active
 	d.cancel = s.active && s.blocked
 	d.active = active
-	d.mask = d.changed && active && s.down(vkLWin)
+	// Inject the Win-menu mask right before Win UP is passed to Windows so that
+	// 0xE8 always lands strictly BETWEEN Win DOWN and Win UP regardless of whether
+	// Ctrl or Win was pressed/released first.
+	if !down && isWinRawcode(k) && s.winNeedsMask {
+		d.mask = true
+		s.winNeedsMask = false
+	}
 	s.active = active
 	return
 }

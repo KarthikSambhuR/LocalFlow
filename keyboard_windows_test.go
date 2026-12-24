@@ -19,8 +19,10 @@ func TestKeyboardModifierOrder(t *testing.T) {
 					s := defaultShortcut()
 					now := time.Now()
 					for i, k := range []uint16{press[0], press[1], press[1], release[0], release[1], 'G'} {
-						d := s.handle(k, i < 3 || i == 5, now)
-						if d.consume || d.cancel || d.mask != (i == 1) || d.changed != (i == 1 || i == 3) || d.active != (i == 1 || i == 2) {
+						down := i < 3 || i == 5
+						d := s.handle(k, down, now)
+						wantMask := !down && isWinRawcode(k)
+						if d.consume || d.cancel || d.mask != wantMask || d.changed != (i == 1 || i == 3) || d.active != (i == 1 || i == 2) {
 							t.Fatalf("press %v release %v step %d: %+v", press, release, i, d)
 						}
 					}
