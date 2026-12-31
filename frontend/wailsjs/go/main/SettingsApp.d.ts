@@ -6,6 +6,8 @@ export function AddDictionaryWord(arg1:string):Promise<void>;
 
 export function AddTransliteration(arg1:string,arg2:string):Promise<void>;
 
+export function AddVoiceSnippet(arg1:string,arg2:string):Promise<void>;
+
 export function ClearLearnedCorrections():Promise<void>;
 
 export function DeleteDictionaryWord(arg1:string):Promise<void>;
@@ -19,6 +21,8 @@ export function DeleteModel(arg1:string):Promise<void>;
 export function DeleteRecording(arg1:number):Promise<void>;
 
 export function DeleteTransliteration(arg1:string):Promise<void>;
+
+export function DeleteVoiceSnippet(arg1:number):Promise<void>;
 
 export function DownloadEssentialAssets():Promise<void>;
 
@@ -61,6 +65,8 @@ export function GetTransliterations():Promise<Array<main.WordMapping>>;
 export function GetUpdateStatus():Promise<main.UpdateState>;
 
 export function GetVersion():Promise<string>;
+
+export function GetVoiceSnippets():Promise<Array<main.VoiceSnippet>>;
 
 export function InstallUpdateAndRestart():Promise<void>;
 
@@ -146,10 +152,14 @@ export function SetStartMinimized(arg1:boolean):Promise<void>;
 
 export function SetStartOnStartup(arg1:boolean):Promise<void>;
 
+export function SetTinyASRLanguage(arg1:string):Promise<void>;
+
 export function StartMeeting(arg1:string):Promise<string>;
 
 export function StopMeeting():Promise<string>;
 
 export function ToggleLearnedCorrection(arg1:number,arg2:boolean):Promise<void>;
+
+export function ToggleVoiceSnippet(arg1:number,arg2:boolean):Promise<void>;
 
 export function UpdateRecording(arg1:number,arg2:string):Promise<void>;

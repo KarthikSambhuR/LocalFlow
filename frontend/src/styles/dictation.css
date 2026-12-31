@@ -34,7 +34,10 @@ html, body {
   z-index: 2147483647;
   will-change: transform, opacity;
   transition: transform 0.34s cubic-bezier(0.55, 0, 0.85, 0.35),
-              opacity 0.24s ease-in 0.1s;
+              opacity 0.24s ease-in 0.1s,
+              width 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              height 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              border-radius 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .module.style-spectrum {
@@ -52,7 +55,10 @@ html, body {
   opacity: 1;
   transform: translateX(-50%) translateY(0) scale(1);
   transition: transform 0.42s cubic-bezier(0.34, 1.56, 0.64, 1),
-              opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+              opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+              width 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              height 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              border-radius 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Hide all visualizers by default; enable only the active style */
@@ -286,4 +292,88 @@ html, body {
   border-color: rgba(15, 23, 42, 0.12);
   color: #0F172A;
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+/* On-demand language pack download progress inside the pill */
+.pill-download {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 14px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease-out;
+}
+
+.module.downloading {
+  width: 176px !important;
+  height: 38px !important;
+  border-radius: 9999px !important;
+}
+
+.module.downloading .pill-download {
+  opacity: 1;
+}
+
+.module.downloading .visualizer,
+.module.downloading .spectrum-visualizer,
+.module.downloading .wave-visualizer,
+.module.downloading .bubble-visualizer,
+.module.downloading .processing-orb-canvas {
+  opacity: 0 !important;
+}
+
+.pill-download-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: 'Urbanist', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: rgba(244, 244, 245, 0.92);
+}
+
+.pill-download-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pill-download-pct {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: #38BDF8;
+}
+
+.pill-download-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.pill-download-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, #2AABEE 0%, #38BDF8 100%);
+  transition: width 0.15s ease-out;
+}
+
+[data-theme="light"] .pill-download-header {
+  color: #0F172A;
+}
+
+[data-theme="light"] .pill-download-pct {
+  color: #0284C7;
+}
+
+[data-theme="light"] .pill-download-track {
+  background: rgba(15, 23, 42, 0.12);
 }

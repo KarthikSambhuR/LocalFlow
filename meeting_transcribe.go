@@ -150,6 +150,16 @@ func transcribeMeetingChunk(samples []float32) (string, string) {
 		}
 	}
 
+	if IsTinyASRActive(meetingModel) && !meetingBilingual {
+		text, lang, err := TranscribeTinyASR(whisperBuf, cfg, nil)
+		if err == nil && text != "" {
+			if lang == "" {
+				lang = "auto"
+			}
+			return cleanSoundTags(text), lang
+		}
+	}
+
 	if IsNeedleWhistleActive(meetingModel) && !meetingBilingual {
 		whistlePath := ResolveWhistleModelPath(cfg)
 		if err := LoadNeedleWhistle(whistlePath); err == nil {

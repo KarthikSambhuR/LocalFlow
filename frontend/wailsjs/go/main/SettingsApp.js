@@ -10,6 +10,10 @@ export function AddTransliteration(arg1, arg2) {
   return window['go']['main']['SettingsApp']['AddTransliteration'](arg1, arg2);
 }
 
+export function AddVoiceSnippet(arg1, arg2) {
+  return window['go']['main']['SettingsApp']['AddVoiceSnippet'](arg1, arg2);
+}
+
 export function ClearLearnedCorrections() {
   return window['go']['main']['SettingsApp']['ClearLearnedCorrections']();
 }
@@ -36,6 +40,10 @@ export function DeleteRecording(arg1) {
 
 export function DeleteTransliteration(arg1) {
   return window['go']['main']['SettingsApp']['DeleteTransliteration'](arg1);
+}
+
+export function DeleteVoiceSnippet(arg1) {
+  return window['go']['main']['SettingsApp']['DeleteVoiceSnippet'](arg1);
 }
 
 export function DownloadEssentialAssets() {
@@ -120,6 +128,10 @@ export function GetUpdateStatus() {
 
 export function GetVersion() {
   return window['go']['main']['SettingsApp']['GetVersion']();
+}
+
+export function GetVoiceSnippets() {
+  return window['go']['main']['SettingsApp']['GetVoiceSnippets']();
 }
 
 export function InstallUpdateAndRestart() {
@@ -290,6 +302,10 @@ export function SetStartOnStartup(arg1) {
   return window['go']['main']['SettingsApp']['SetStartOnStartup'](arg1);
 }
 
+export function SetTinyASRLanguage(arg1) {
+  return window['go']['main']['SettingsApp']['SetTinyASRLanguage'](arg1);
+}
+
 export function StartMeeting(arg1) {
   return window['go']['main']['SettingsApp']['StartMeeting'](arg1);
 }
@@ -300,6 +316,10 @@ export function StopMeeting() {
 
 export function ToggleLearnedCorrection(arg1, arg2) {
   return window['go']['main']['SettingsApp']['ToggleLearnedCorrection'](arg1, arg2);
+}
+
+export function ToggleVoiceSnippet(arg1, arg2) {
+  return window['go']['main']['SettingsApp']['ToggleVoiceSnippet'](arg1, arg2);
 }
 
 export function UpdateRecording(arg1, arg2) {

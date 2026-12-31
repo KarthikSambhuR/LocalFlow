@@ -16,6 +16,9 @@ var (
 	snakeCaseCmdRe   = regexp.MustCompile(`(?i)\bsnake case[ \t]+([a-z]+(?:[ \t]+[a-z]+){1,4})\b`)
 	multiSpaceLineRe = regexp.MustCompile(`[ \t]{2,}`)
 	spaceBeforePncRe = regexp.MustCompile(`\s+([,.!?;:])`)
+	ellipsisLowerRe  = regexp.MustCompile(`(?:\.{2,}|…)+([ \t]+)(\p{Ll})`)
+	ellipsisOtherRe  = regexp.MustCompile(`(?:\.{2,}|…)+`)
+	dupPunctRe       = regexp.MustCompile(`([,.!?])[,.]+`)
 )
 
 // ApplyNonLLMPostProcess runs a fast (<1ms) deterministic accuracy & polish pipeline
@@ -28,7 +31,7 @@ var (
 //  6. Context-aware homophone & compound tech-term disambiguation
 //  7. Sentence-start capitalization
 func ApplyNonLLMPostProcess(text string, appCategory string) string {
-	text = strings.TrimSpace(text)
+	text = ApplyScriptSpacingGuard(text)
 	if text == "" {
 		return ""
 	}
@@ -93,14 +96,30 @@ func ApplyNonLLMPostProcess(text string, appCategory string) string {
 	// 6. Lightweight context-aware homophone & compound tech disambiguator
 	text = disambiguateHomophones(text, appCategory)
 
-	// 7. Clean spacing and enforce sentence-start capitalization
+	// 7. Clean excessive dots/ellipses (e.g. TinyASR "..." pause tokens), L1 script spacing, and sentence-start capitalization
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
-		line = multiSpaceLineRe.ReplaceAllString(line, " ")
-		line = spaceBeforePncRe.ReplaceAllString(line, "$1")
+		line = cleanExcessiveDots(line)
+		line = ApplyScriptSpacingGuard(line)
 		lines[i] = capitalizeSentenceStarts(strings.TrimSpace(line))
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// cleanExcessiveDots collapses spammy ellipses ("...", "..", "…") emitted by ASR models
+// like TinyASR into clean punctuation ("," before a lowercase continuation, "." otherwise)
+// and removes duplicate adjacent punctuation like ",." or "?.".
+func cleanExcessiveDots(s string) string {
+	if !strings.Contains(s, "..") && !strings.Contains(s, "…") {
+		return dupPunctRe.ReplaceAllString(s, "$1")
+	}
+	// Mid-sentence pause followed by a lowercase word -> comma
+	s = ellipsisLowerRe.ReplaceAllString(s, ",$1$2")
+	// Remaining ellipses -> single period
+	s = ellipsisOtherRe.ReplaceAllString(s, ".")
+	// Collapse any leftover double punctuation (e.g. ",." -> ",", "?." -> "?")
+	s = dupPunctRe.ReplaceAllString(s, "$1")
+	return s
 }
 
 func removeImmediateStutters(text string) string {

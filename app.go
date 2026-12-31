@@ -106,6 +106,7 @@ type App struct {
 	interimTranscripts      []string
 	lastPreviewSampleCount  int
 	lastPreviewText         string
+	lastTimedWords          []TimedWord
 	lastSpeechUnixNano      atomic.Int64
 	streamingActive         bool
 	streamingWG             sync.WaitGroup
@@ -721,6 +722,11 @@ func getModelsDirectory() string {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	SetTinyASRPackDownloadCallback(func(p TinyASRPackDownloadProgress) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "pill-download-progress", p)
+		}
+	})
 	cfg := loadConfig()
 	if cfg.KeybindCaptureActive {
 		cfg.KeybindCaptureActive = false
@@ -876,7 +882,7 @@ func (a *App) listenToKeyboard() {
 		initCaptureDevice(activeMicName)
 	}
 
-	const keyReleaseDebounce = 120 * time.Millisecond
+	const keyReleaseDebounce = 200 * time.Millisecond
 	const trailingAudioWindow = 400 * time.Millisecond
 	var releaseTimer *time.Timer
 	var releaseCh <-chan time.Time
@@ -1022,6 +1028,13 @@ func (a *App) listenToKeyboard() {
 			recordingNow := isRecording
 			a.mutex.Unlock()
 			if recordingNow {
+				// Double-check physical key state before stopping: if both chord keys are still
+				// reported down by Windows, a transient bounce/reconcile misfired—keep recording.
+				sc := getCachedKeyboardShortcutConfig()
+				if sc.key1Rawcode != 0 && sc.key1Rawcode != 255 && sc.key2Rawcode != 0 &&
+					isHotkeyKeyPhysicallyDown(sc.key1Rawcode) && isHotkeyKeyPhysicallyDown(sc.key2Rawcode) {
+					continue
+				}
 				stopRecordingAndTranscribe(trailingAudioWindow - keyReleaseDebounce)
 			}
 
@@ -1074,6 +1087,7 @@ func (a *App) listenToKeyboard() {
 				a.interimTranscripts = make([]string, 0)
 				a.lastPreviewSampleCount = 0
 				a.lastPreviewText = ""
+				a.lastTimedWords = nil
 				a.lastSpeechUnixNano.Store(0)
 				a.routingDecided = false
 				a.useConformer = false
@@ -1200,6 +1214,16 @@ var procGetAsyncKeyState = user32.NewProc("GetAsyncKeyState")
 func isVirtualKeyDown(vk uint16) bool {
 	ret, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
 	return (uint16(ret) & 0x8000) != 0
+}
+
+func isHotkeyKeyPhysicallyDown(configured uint16) bool {
+	if isCtrlRawcode(configured) {
+		return isVirtualKeyDown(vkLControl) || isVirtualKeyDown(vkRControl)
+	}
+	if isWinRawcode(configured) {
+		return isVirtualKeyDown(vkLWin) || isVirtualKeyDown(vkRWin)
+	}
+	return isVirtualKeyDown(configured)
 }
 
 func isSameHotkeyKey(rawcode uint16, configured uint16) bool {
@@ -1387,6 +1411,27 @@ func (a *App) ensureActiveModel() {
 		return
 	}
 
+	if IsTinyASRActive(activeModel) {
+		tinyDir := ResolveTinyASRModelDir(cfg)
+		if a.loadedModelPath == activeModel {
+			return
+		}
+		if a.whisperCtx != nil {
+			C.whisper_free(a.whisperCtx)
+			a.whisperCtx = nil
+		}
+		FreeConformerSessions()
+		FreeParakeetSessions()
+		FreeIndicTranscribeSessions()
+		if err := LoadTinyASRSessions(tinyDir, cfg.TinyASRLanguage); err != nil {
+			fmt.Printf("[TinyASR] Error loading model: %v\n", err)
+			a.loadedModelPath = ""
+		} else {
+			a.loadedModelPath = activeModel
+		}
+		return
+	}
+
 	if IsNeedleWhistleActive(activeModel) {
 		whistlePath := ResolveWhistleModelPath(cfg)
 		if fileExists(whistlePath) {
@@ -1396,6 +1441,8 @@ func (a *App) ensureActiveModel() {
 			}
 			FreeConformerSessions()
 			FreeParakeetSessions()
+			FreeTinyASRSessions()
+	FreePunctModelSession()
 			if err := LoadNeedleWhistle(whistlePath); err != nil {
 				fmt.Printf("[Needle Whistle] Error loading Whistle model: %v\n", err)
 			} else {
@@ -1487,6 +1534,8 @@ func (a *App) ensureActiveModel() {
 	FreeConformerSessions()
 	FreeParakeetSessions()
 	FreeIndicTranscribeSessions()
+	FreeTinyASRSessions()
+	FreePunctModelSession()
 	a.ensureWhisperLoaded(cfg, activeModel)
 }
 
@@ -1709,9 +1758,22 @@ func (a *App) transcribe() {
 	var llmTimeUs int64
 	var appliedLearned []AppliedLearnedRule
 	if !isBlank {
-		// Non-LLM deterministic accuracy pipeline (<1ms): disfluencies, stutters,
-		// voice commands, ITN (numbers/currencies/times/emails/dev flags), and homophones.
+		// L1 + deterministic accuracy pipeline (<1ms): Unicode NFC, Malayalam chillu & script spacing,
+		// disfluencies, stutters, voice commands, ITN, and homophones.
 		result = ApplyNonLLMPostProcess(result, activeAppCtx.Category)
+		// L2: Optional Horizon-Labs multilingual INT8 ONNX punctuation & truecasing (88 langs incl. Malayalam)
+		if restored, ok := RestorePunctuationAndCase(result, cfg); ok {
+			result = restored
+		}
+		// L3: Prosodic/acoustic punctuation fusion & universal fallback (<1ms, word timestamps + F0 pitch tilt)
+		a.mutex.Lock()
+		timedWords := a.lastTimedWords
+		a.mutex.Unlock()
+		if len(timedWords) > 0 {
+			result = ApplyProsodicPunctuation(result, timedWords, cacheCopy, 16000)
+		}
+		// Re-apply L1 script spacing guard after L2/L3 punctuation edits
+		result = ApplyScriptSpacingGuard(result)
 		if cfg.SelfLearningEnabled {
 			result, appliedLearned = ApplyLearnedPersonalization(result, activeAppCtx.Category)
 		}
@@ -2675,6 +2737,20 @@ func (a *App) transcribeChunk(chunk []float32) string {
 		if err != nil {
 			fmt.Println("[Parakeet] Chunk transcription failed:", err)
 			return ""
+		}
+		return text
+	}
+
+	if IsTinyASRActive(cfg.ActiveModel) {
+		text, _, words, err := TranscribeTinyASRWithTimestamps(whisperBuf, cfg, hotwords)
+		if err != nil {
+			fmt.Println("[TinyASR] Chunk transcription failed:", err)
+			return ""
+		}
+		if len(words) > 0 {
+			a.mutex.Lock()
+			a.lastTimedWords = append(a.lastTimedWords, words...)
+			a.mutex.Unlock()
 		}
 		return text
 	}

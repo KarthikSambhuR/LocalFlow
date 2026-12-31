@@ -97,6 +97,8 @@ type Config struct {
 	GemmaAudioManglish         bool    `json:"gemma_audio_manglish"`
 	IndicTranscribeMode        string  `json:"indic_transcribe_mode"`
 	IndicTranscribeLanguage    string  `json:"indic_transcribe_language"`
+	TinyASRLanguage            string  `json:"tinyasr_language"`
+	PunctModelEnabled          bool    `json:"punct_model_enabled"`
 
 	// Meeting-specific model configurations (independent of user dictation settings)
 	MeetingModel               string  `json:"meeting_model"`
@@ -149,6 +151,8 @@ func loadConfig() Config {
 		GemmaAudioManglish:         false,
 		IndicTranscribeMode:        "multilingual",
 		IndicTranscribeLanguage:    "hi",
+		TinyASRLanguage:            "auto",
+		PunctModelEnabled:          true,
 		MeetingModel:               "ggml-tiny.en.bin",
 		MeetingBilingual:           false,
 		MeetingLLMModel:            "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
@@ -264,6 +268,9 @@ func loadConfig() Config {
 	}
 	if cfg.GemmaAudioLanguage == "" {
 		cfg.GemmaAudioLanguage = "auto"
+	}
+	if cfg.TinyASRLanguage == "" {
+		cfg.TinyASRLanguage = "auto"
 	}
 	if cfg.BilingualConformerModel == "" {
 		cfg.BilingualConformerModel = "indicconformer.int8.onnx"

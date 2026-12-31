@@ -71,15 +71,35 @@ func TestKeyboardMissingRelease(t *testing.T) {
 		now := time.Now()
 		s.handle(vkLControl, true, now)
 		s.handle(vkLWin, true, now)
-		check := func(k uint16) bool { return k != missing }
+		check := func(k uint16) bool { return k != missing && !isSameHotkeyKey(k, missing) }
+		// Fresh press must never be pruned
 		if s.reconcile(now.Add(time.Millisecond), check) {
 			t.Fatal("pruned fresh press")
 		}
-		if !s.reconcile(now.Add(time.Second), check) || s.active {
-			t.Fatal("missed release")
+		// Transient missed polls (< reconcileMissThreshold) must NOT drop the active chord
+		for i := 1; i < reconcileMissThreshold; i++ {
+			if s.reconcile(now.Add(time.Second+time.Duration(i)*100*time.Millisecond), check) || !s.active {
+				t.Fatalf("dropped chord prematurely on miss %d", i)
+			}
+		}
+		// Confirming on the threshold poll cleanly reconciles a genuinely missed release
+		if !s.reconcile(now.Add(2*time.Second), check) || s.active {
+			t.Fatal("missed release after threshold")
 		}
 		if d := s.handle('G', true, now); d != (keyDecision{}) {
 			t.Fatal(d)
+		}
+	}
+
+	// Sibling modifier check: holding Right Ctrl when normalized to vkLControl must NOT drop
+	s := defaultShortcut()
+	now := time.Now()
+	s.handle(vkLControl, true, now)
+	s.handle(vkLWin, true, now)
+	rightCtrlCheck := func(k uint16) bool { return k == vkRControl || k == vkLWin }
+	for i := 0; i < reconcileMissThreshold+2; i++ {
+		if s.reconcile(now.Add(time.Second+time.Duration(i)*100*time.Millisecond), rightCtrlCheck) || !s.active {
+			t.Fatal("dropped chord while sibling Right Ctrl was still down")
 		}
 	}
 }

@@ -24,6 +24,10 @@ let bubbleCanvas = null;
 let processingOrbCanvas = null;
 let previewPill = null;
 let previewText = null;
+let downloadLabel = null;
+let downloadPct = null;
+let downloadFill = null;
+let downloadClearTimer = null;
 
 let currentPillStyle = 'bars';
 const spectrumTargets = new Array(SPECTRUM_COUNT).fill(3);
@@ -324,9 +328,63 @@ function absorbLivePreview() {
   previewPill.classList.add('absorbing');
 }
 
+function clearDownloadProgress() {
+  if (downloadClearTimer) {
+    clearTimeout(downloadClearTimer);
+    downloadClearTimer = null;
+  }
+  if (moduleNode) {
+    moduleNode.classList.remove('downloading');
+  }
+  if (downloadFill) {
+    downloadFill.style.width = '0%';
+  }
+  if (downloadPct) {
+    downloadPct.textContent = '0%';
+  }
+}
+
+function showDownloadProgress(progress) {
+  if (!moduleNode || !progress) return;
+  if (!state.isActive && !state.isProcessing) return;
+
+  if (downloadClearTimer) {
+    clearTimeout(downloadClearTimer);
+    downloadClearTimer = null;
+  }
+
+  if (!progress.active || progress.failed) {
+    clearDownloadProgress();
+    return;
+  }
+
+  const pct = Math.max(0, Math.min(100, Number(progress.percent) || 0));
+  const lang = (progress.lang || 'Language').trim();
+
+  if (downloadLabel) {
+    downloadLabel.textContent = `Downloading ${lang}`;
+  }
+  if (downloadPct) {
+    downloadPct.textContent = `${pct}%`;
+  }
+  if (downloadFill) {
+    downloadFill.style.width = `${pct}%`;
+  }
+
+  moduleNode.classList.add('downloading');
+
+  if (progress.done || pct >= 100) {
+    downloadClearTimer = setTimeout(() => {
+      downloadClearTimer = null;
+      if (moduleNode) moduleNode.classList.remove('downloading');
+    }, 260);
+  }
+}
+
 function showModule() {
   clearHideTimers();
   clearLivePreview();
+  clearDownloadProgress();
   state.isActive = true;
   state.isProcessing = false;
   moduleNode.classList.remove('processing', 'refining', 'loading-model');
@@ -344,9 +402,10 @@ function showModule() {
 function performHide() {
   clearHideTimers();
   clearLivePreview();
+  clearDownloadProgress();
   state.isActive = false;
   state.isProcessing = false;
-  moduleNode.classList.remove('active', 'processing', 'refining', 'loading-model');
+  moduleNode.classList.remove('active', 'processing', 'refining', 'loading-model', 'downloading');
   resetVisuals();
   setTimeout(() => {
     if (!state.isActive && !pendingHide) {
@@ -388,6 +447,7 @@ function showProcessing() {
 function showRefining() {
   clearHideTimers();
   absorbLivePreview();
+  clearDownloadProgress();
   state.isProcessing = true;
   resetTargets();
   moduleNode.classList.remove('active', 'loading-model');
@@ -396,6 +456,7 @@ function showRefining() {
 
 function showLoadingModel() {
   clearHideTimers();
+  clearDownloadProgress();
   state.isActive = true;
   state.isProcessing = false;
   moduleNode.classList.remove('processing', 'refining');
@@ -445,6 +506,9 @@ function setupWails() {
   window.runtime.EventsOn('pill-style', (style) => {
     applyPillStyle(style);
   });
+  window.runtime.EventsOn('pill-download-progress', (progress) => {
+    showDownloadProgress(progress);
+  });
   window.runtime.EventsOn('live-preview', (text) => {
     if (!previewPill || !previewText) return;
     if (!state.isActive || state.isProcessing) return;
@@ -480,6 +544,9 @@ async function init() {
     processingOrbCanvas = pill.processingOrb;
     previewPill = pill.previewPill;
     previewText = pill.previewText;
+    downloadLabel = pill.downloadLabel;
+    downloadPct = pill.downloadPct;
+    downloadFill = pill.downloadFill;
 
     if (window.go?.main?.App?.GetPillStyle) {
       try {

@@ -57,6 +57,8 @@ export namespace main {
 	    gemma_audio_manglish: boolean;
 	    indic_transcribe_mode: string;
 	    indic_transcribe_language: string;
+	    tinyasr_language: string;
+	    punct_model_enabled: boolean;
 	    meeting_model: string;
 	    meeting_bilingual: boolean;
 	    meeting_llm_model: string;
@@ -111,6 +113,8 @@ export namespace main {
 	        this.gemma_audio_manglish = source["gemma_audio_manglish"];
 	        this.indic_transcribe_mode = source["indic_transcribe_mode"];
 	        this.indic_transcribe_language = source["indic_transcribe_language"];
+	        this.tinyasr_language = source["tinyasr_language"];
+	        this.punct_model_enabled = source["punct_model_enabled"];
 	        this.meeting_model = source["meeting_model"];
 	        this.meeting_bilingual = source["meeting_bilingual"];
 	        this.meeting_llm_model = source["meeting_llm_model"];
@@ -339,6 +343,26 @@ export namespace main {
 	        this.status = source["status"];
 	        this.version = source["version"];
 	        this.percent = source["percent"];
+	    }
+	}
+	export class VoiceSnippet {
+	    id: number;
+	    trigger: string;
+	    expansion: string;
+	    enabled: boolean;
+	    created_at: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new VoiceSnippet(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.trigger = source["trigger"];
+	        this.expansion = source["expansion"];
+	        this.enabled = source["enabled"];
+	        this.created_at = source["created_at"];
 	    }
 	}
 	export class WordMapping {

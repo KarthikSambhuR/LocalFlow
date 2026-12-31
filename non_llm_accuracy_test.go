@@ -139,35 +139,39 @@ func TestNonLLMPostProcess(t *testing.T) {
 }
 
 func TestSmartInsertion(t *testing.T) {
-	// 1. Mid-sentence insertion: auto-space + auto-lowercase common word
+	// 1. Preserves opening capitalization, never prepends leading space, appends trailing space
 	sc := ScreenContext{
 		PrecedingText:    "I think",
 		CharsBeforeCaret: "hink",
 	}
 	got := ApplySmartInsertion("We should ship it.", sc, nil)
-	if got != " we should ship it." {
-		t.Fatalf("mid-sentence smart insert = %q, want %q", got, " we should ship it.")
+	if got != "We should ship it. " {
+		t.Fatalf("smart insert = %q, want %q", got, "We should ship it. ")
 	}
 
-	// 2. Preserve proper noun / dictionary term mid-sentence
-	sc2 := ScreenContext{
-		PrecedingText:    "Ask ",
-		CharsBeforeCaret: "Ask ",
-		ScreenTerms:      []string{"Karthik"},
-	}
-	got2 := ApplySmartInsertion("Karthik about LocalFlow.", sc2, []string{"LocalFlow"})
-	if got2 != "Karthik about LocalFlow." {
-		t.Fatalf("proper noun preservation = %q", got2)
+	// 2. Empty screen context also appends a single trailing space
+	got2 := ApplySmartInsertion("Karthik about LocalFlow.", ScreenContext{}, []string{"LocalFlow"})
+	if got2 != "Karthik about LocalFlow. " {
+		t.Fatalf("empty context smart insert = %q, want %q", got2, "Karthik about LocalFlow. ")
 	}
 
-	// 3. Seam deduplication ("and " + "and then")
+	// 3. Seam deduplication ("and " + "and then") + trailing space
 	sc3 := ScreenContext{
 		PrecedingText:    "We built it and ",
 		CharsBeforeCaret: "and ",
 	}
 	got3 := ApplySmartInsertion("And then tested it.", sc3, nil)
-	if got3 != "then tested it." {
-		t.Fatalf("seam dedup = %q, want %q", got3, "then tested it.")
+	if got3 != "then tested it. " {
+		t.Fatalf("seam dedup = %q, want %q", got3, "then tested it. ")
+	}
+
+	// 4. Excessive TinyASR ellipses cleanup
+	dotsGot := ApplyNonLLMPostProcess("What I want next is... You know... stuff... like punctuation.", "general")
+	if strings.Contains(dotsGot, "...") || strings.Contains(dotsGot, "..") {
+		t.Fatalf("excessive dots not cleaned: %q", dotsGot)
+	}
+	if dotsGot != "What I want next is. You know, stuff, like punctuation." {
+		t.Fatalf("cleanExcessiveDots = %q, want %q", dotsGot, "What I want next is. You know, stuff, like punctuation.")
 	}
 }
 

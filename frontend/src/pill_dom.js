@@ -60,6 +60,24 @@ export function mountPillDom() {
   bubbleViz.appendChild(bubbleCanvas);
   moduleNode.appendChild(bubbleViz);
 
+  // 5. On-demand language pack download progress bar
+  const downloadWrap = document.createElement('div');
+  downloadWrap.className = 'pill-download';
+  downloadWrap.setAttribute('aria-label', 'Downloading language pack');
+  downloadWrap.innerHTML = `
+    <div class="pill-download-header">
+      <span class="pill-download-label">Downloading…</span>
+      <span class="pill-download-pct">0%</span>
+    </div>
+    <div class="pill-download-track">
+      <div class="pill-download-fill"></div>
+    </div>
+  `;
+  const downloadLabel = downloadWrap.querySelector('.pill-download-label');
+  const downloadPct = downloadWrap.querySelector('.pill-download-pct');
+  const downloadFill = downloadWrap.querySelector('.pill-download-fill');
+  moduleNode.appendChild(downloadWrap);
+
   root.appendChild(moduleNode);
 
   const previewPill = document.createElement('div');
@@ -70,5 +88,17 @@ export function mountPillDom() {
   previewPill.appendChild(previewText);
   root.appendChild(previewPill);
 
-  return { moduleNode, bars, spectrumBars, wavePath, bubbleCanvas, processingOrb, previewPill, previewText };
+  return {
+    moduleNode,
+    bars,
+    spectrumBars,
+    wavePath,
+    bubbleCanvas,
+    processingOrb,
+    previewPill,
+    previewText,
+    downloadLabel,
+    downloadPct,
+    downloadFill,
+  };
 }

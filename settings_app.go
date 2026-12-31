@@ -261,6 +261,13 @@ func (s *SettingsApp) RetranscribeRecording(id int) (Recording, error) {
 		}
 		rawText = text
 
+	case IsTinyASRActive(cfg.ActiveModel):
+		text, _, err := TranscribeTinyASR(samples, cfg, nil)
+		if err != nil {
+			return Recording{}, err
+		}
+		rawText = text
+
 	case IsNeedleWhistleActive(cfg.ActiveModel):
 		if err := ensureSettingsONNX(); err != nil {
 			return Recording{}, fmt.Errorf("ONNX initialization failed: %w", err)
@@ -771,6 +778,18 @@ var AvailableModels = []WhisperModelInfo{
 		ModelType:        "whisper",
 	},
 	{
+		ID:               "telegram-tinyasr",
+		Name:             "Telegram TinyASR (75 Languages)",
+		Filename:         "tinyasr",
+		URL:              "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz?download=true",
+		SizeMB:           76,
+		SpeedLabel:       "Ultra-Fast (~100 MB RAM)",
+		SpeedDescription: "INT4 Zipformer · EN & ML Ready + Auto-DL",
+		Description:      "Telegram's ultra-tiny INT4 speech recognition suite (~76 MB core with English, Malayalam, TinyLID auto-detect & Silero VAD). Other languages download automatically on demand when detected (~30–37 MB each).",
+		Language:         "multilingual",
+		ModelType:        "whisper",
+	},
+	{
 		ID:               "cactus-whistle",
 		Name:             "Cactus Whistle (Multilingual)",
 		Filename:         "whistle.cact",
@@ -853,6 +872,18 @@ var AvailableModels = []WhisperModelInfo{
 		Description:      "Bodhan AI Indic-Transcribe Flex (Full FP32 ONNX). Maximum accuracy across 27 Indian languages with native, mixed-script, and Romanized modes.",
 		Language:         "multilingual",
 		ModelType:        "whisper",
+	},
+	{
+		ID:               "horizon-punct-small",
+		Name:             "Horizon Punctuation & Case (88 Languages)",
+		Filename:         "punctuation",
+		URL:              "https://huggingface.co/Horizon-Labs/multilingual-punctuation-truecase-small/resolve/main/onnx/model_quantized.onnx?download=true",
+		SizeMB:           302,
+		SpeedLabel:       "Blazing Fast (~25 ms)",
+		SpeedDescription: "mmBERT-small INT8 ONNX · 88 Languages",
+		Description:      "Zero-hallucination INT8 ONNX punctuation & truecasing encoder covering 88 languages (including Malayalam & English) in ~15–40 ms on CPU without an LLM.",
+		Language:         "multilingual",
+		ModelType:        "llm",
 	},
 	{
 		ID:               "smollm2-135m",
@@ -989,7 +1020,11 @@ func (s *SettingsApp) GetModelsList() []ModelStatus {
 		pathInLocal := filepath.Join("models", m.Filename)
 
 		isDownloaded := false
-		if IsParakeetActive(m.ID) {
+		if IsTinyASRActive(m.ID) {
+			isDownloaded = IsTinyASRModelDownloaded(modelsDir)
+		} else if IsPunctModelID(m.ID) {
+			isDownloaded = IsPunctModelDownloaded(modelsDir)
+		} else if IsParakeetActive(m.ID) {
 			isDownloaded = IsParakeetModelDownloaded(modelsDir, m.ID)
 		} else if IsIndicTranscribeActive(m.ID) {
 			isDownloaded = IsIndicTranscribeModelDownloaded(modelsDir, m.ID)
@@ -1017,16 +1052,20 @@ func (s *SettingsApp) GetModelsList() []ModelStatus {
 		isActive := m.Filename == activeFilename
 		if m.ID == "gemma4-e2b-audio" {
 			isActive = isGemmaAudioActive
+		} else if IsPunctModelID(m.ID) {
+			isActive = isDownloaded && cfg.PunctModelEnabled
 		} else if m.ModelType == "llm" {
 			isActive = m.Filename == cfg.LLMActiveModel
 		}
 
 		isDisabled := m.IsDisabled
 		isConformerActive := activeFilename == "indicconformer.int8.onnx" || activeFilename == "indicconformer.fp32.onnx"
-		if isConformerActive && m.ModelType == "llm" && m.ID != "gemma4-e2b" && m.ID != "sarvam-1-3b" {
-			isDisabled = true
-		} else if isGemmaAudioActive && m.ModelType == "llm" && m.ID != "gemma4-e2b" {
-			isDisabled = true
+		if !IsPunctModelID(m.ID) {
+			if isConformerActive && m.ModelType == "llm" && m.ID != "gemma4-e2b" && m.ID != "sarvam-1-3b" {
+				isDisabled = true
+			} else if isGemmaAudioActive && m.ModelType == "llm" && m.ID != "gemma4-e2b" {
+				isDisabled = true
+			}
 		}
 
 		out = append(out, ModelStatus{
@@ -1059,6 +1098,18 @@ func (s *SettingsApp) getModelsDir() string {
 func (s *SettingsApp) ensureModelInDataFolder(filename string) error {
 	modelsDir := s.getModelsDir()
 	targetPath := filepath.Join(modelsDir, filename)
+	if IsTinyASRActive(filename) {
+		if !IsTinyASRModelDownloaded(modelsDir) {
+			return fmt.Errorf("incomplete TinyASR model %s", filename)
+		}
+		return nil
+	}
+	if IsPunctModelID(filename) {
+		if !IsPunctModelDownloaded(modelsDir) {
+			return fmt.Errorf("incomplete punctuation ONNX model %s", filename)
+		}
+		return nil
+	}
 	if IsIndicTranscribeActive(filename) {
 		if !IsIndicTranscribeModelDownloaded(modelsDir, filename) {
 			return fmt.Errorf("incomplete Indic model %s", filename)
@@ -1202,6 +1253,119 @@ func (s *SettingsApp) DownloadModel(id string) {
 
 		modelsDir := s.getModelsDir()
 		_ = os.MkdirAll(modelsDir, 0755)
+
+		if IsPunctModelID(id) {
+			files := PunctModelFiles()
+			targetDir := filepath.Join(modelsDir, punctModelDir)
+			if err := os.MkdirAll(targetDir, 0755); err != nil {
+				wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+				return
+			}
+			var totalApproxBytes int64
+			for _, f := range files {
+				totalApproxBytes += f.ApproxMB * 1024 * 1024
+			}
+			var downloadedSoFar int64
+			for _, f := range files {
+				destPath := filepath.Join(targetDir, f.Filename)
+				if st, err := os.Stat(destPath); err == nil && st.Size() > 0 {
+					downloadedSoFar += f.ApproxMB * 1024 * 1024
+					continue
+				}
+				startTime := time.Now()
+				fileApprox := f.ApproxMB * 1024 * 1024
+				err := downloadRawFileWithProgress(f.URL, destPath, func(written, total int64) {
+					overall := int(((downloadedSoFar + written) * 100) / totalApproxBytes)
+					if overall > 99 {
+						overall = 99
+					}
+					elapsed := time.Since(startTime).Seconds()
+					var speed float64
+					var eta time.Duration
+					if elapsed > 0 {
+						speed = float64(written) / elapsed
+						if speed > 0 {
+							rem := totalApproxBytes - (downloadedSoFar + written)
+							if rem < 0 {
+								rem = 0
+							}
+							eta = time.Duration(float64(rem)/speed) * time.Second
+						}
+					}
+					downloadLock.Lock()
+					downloadProgress[id] = overall
+					downloadLock.Unlock()
+					wailsRuntime.EventsEmit(s.ctx, "model-download-progress", id, overall, formatBytes(speed)+"/s", formatDuration(eta))
+				})
+				if err != nil {
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+					return
+				}
+				downloadedSoFar += fileApprox
+			}
+			wailsRuntime.EventsEmit(s.ctx, "model-download-done", id)
+			return
+		}
+
+		if IsTinyASRActive(id) {
+			files := TinyASRCoreFiles()
+			targetDir := filepath.Join(modelsDir, "tinyasr")
+			if err := os.MkdirAll(targetDir, 0755); err != nil {
+				wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+				return
+			}
+			var totalApproxBytes int64
+			for _, f := range files {
+				totalApproxBytes += f.ApproxMB * 1024 * 1024
+			}
+			if totalApproxBytes <= 0 {
+				totalApproxBytes = 38 * 1024 * 1024
+			}
+			var downloadedSoFar int64
+			for _, f := range files {
+				destPath := filepath.Join(targetDir, f.Filename)
+				if st, err := os.Stat(destPath); err == nil && st.Size() > 0 {
+					downloadedSoFar += f.ApproxMB * 1024 * 1024
+					continue
+				}
+				startTime := time.Now()
+				fileApprox := f.ApproxMB * 1024 * 1024
+				err := downloadGzippedFile(f.URL, destPath, func(written, total int64) {
+					fileTotal := total
+					if fileTotal <= 0 {
+						fileTotal = fileApprox
+					}
+					overall := int(((downloadedSoFar + written) * 100) / totalApproxBytes)
+					if overall > 99 {
+						overall = 99
+					}
+					elapsed := time.Since(startTime).Seconds()
+					var speed float64
+					var eta time.Duration
+					if elapsed > 0 {
+						speed = float64(written) / elapsed
+						if speed > 0 {
+							rem := totalApproxBytes - (downloadedSoFar + written)
+							if rem < 0 {
+								rem = 0
+							}
+							eta = time.Duration(float64(rem)/speed) * time.Second
+						}
+					}
+					downloadLock.Lock()
+					downloadProgress[id] = overall
+					downloadLock.Unlock()
+					wailsRuntime.EventsEmit(s.ctx, "model-download-progress", id, overall, formatBytes(speed)+"/s", formatDuration(eta))
+				})
+				if err != nil {
+					wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
+					return
+				}
+				downloadedSoFar += fileApprox
+			}
+			wailsRuntime.EventsEmit(s.ctx, "model-download-done", id)
+			return
+		}
 
 		if IsIndicTranscribeActive(id) {
 			dirName, files := IndicTranscribeModelFiles(id)
@@ -1487,6 +1651,10 @@ func (s *SettingsApp) SetActiveModel(id string) error {
 	}
 
 	cfg := loadConfig()
+	if IsPunctModelID(targetModel.ID) {
+		cfg.PunctModelEnabled = !cfg.PunctModelEnabled
+		return saveConfig(cfg)
+	}
 	isConformerActive := targetModel.Filename == "indicconformer.int8.onnx" || targetModel.Filename == "indicconformer.fp32.onnx"
 	isGemmaAudioActive := targetModel.ID == "gemma4-e2b-audio"
 	if targetModel.ModelType == "llm" {
@@ -1570,7 +1738,13 @@ func (s *SettingsApp) DeleteModel(filename string) error {
 	}
 
 	var err error
-	if IsParakeetActive(filename) || IsIndicTranscribeActive(filename) {
+	if IsTinyASRActive(filename) {
+		FreeTinyASRSessions()
+		err = os.RemoveAll(pathToDelete)
+	} else if IsPunctModelID(filename) {
+		FreePunctModelSession()
+		err = os.RemoveAll(pathToDelete)
+	} else if IsParakeetActive(filename) || IsIndicTranscribeActive(filename) {
 		err = os.RemoveAll(pathToDelete)
 	} else {
 		err = os.Remove(pathToDelete)
@@ -1837,6 +2011,24 @@ func (s *SettingsApp) SetIndicTranscribeLanguage(language string) {
 	}
 	cfg.IndicTranscribeLanguage = language
 	saveConfig(cfg)
+}
+
+func (s *SettingsApp) SetTinyASRLanguage(language string) {
+	cfg := loadConfig()
+	norm := normalizeTinyASRLang(language)
+	cfg.TinyASRLanguage = norm
+	saveConfig(cfg)
+	// Pre-download the selected language pack in the background if needed
+	if norm != "auto" {
+		modelDir := ResolveTinyASRModelDir(cfg)
+		if IsTinyASRModelDownloaded(filepath.Join(getDataDir(cfg), "models")) {
+			go func() {
+				if _, err := EnsureTinyASRPackDownloaded(modelDir, norm); err != nil {
+					fmt.Printf("[TinyASR] Background pack download for %s failed: %v\n", norm, err)
+				}
+			}()
+		}
+	}
 }
 
 func (s *SettingsApp) SetBilingualRoutingEnabled(enabled bool) {

@@ -232,10 +232,12 @@ export async function setupMeetingsTab() {
             const isIndic = m.filename.includes('indicconformer');
             const isIndicTranscribe = m.filename.includes('indic-transcribe');
             const isWhistle = m.filename.includes('whistle');
+            const isTinyASR = m.filename === 'tinyasr' || m.id === 'telegram-tinyasr';
             let badge = 'Multilingual';
             if (isEn) badge = 'English';
             else if (isIndic) badge = 'Malayalam';
             else if (isIndicTranscribe) badge = 'Indic';
+            else if (isTinyASR) badge = 'TinyASR';
             else if (isWhistle) badge = 'Whistle';
             modelList.push({ val: m.filename, name: m.name, badge: badge });
           });

@@ -771,8 +771,94 @@ const MODEL_FAMILY_ICONS = {
   sarvam: `<img src="${sarvamLogo}" alt="Sarvam AI" class="brand-logo-img" style="object-fit: cover; border-radius: 6px;" />`,
   nvidia: `<img src="${nvidiaLogo}" alt="NVIDIA" class="brand-logo-img" style="object-fit: cover;" />`,
   moondream: `<img src="${moondreamLogo}" alt="Moondream" class="brand-logo-img" style="object-fit: contain;" />`,
-  bodhan: `<img src="${bodhanLogo}" alt="Bodhan AI" class="brand-logo-img" style="object-fit: contain; padding: 1px;" />`
+  bodhan: `<img src="${bodhanLogo}" alt="Bodhan AI" class="brand-logo-img" style="object-fit: contain; padding: 1px;" />`,
+  telegram: `<svg viewBox="0 0 24 24" width="22" height="22" aria-label="Telegram"><circle cx="12" cy="12" r="12" fill="#2AABEE"/><path fill="#ffffff" d="M5.491 11.74l11.57-4.461c.537-.194 1.006.131.832.943l.001-.001-1.97 9.281c-.146.658-.537.818-1.084.508l-3-2.211-1.447 1.394c-.16.16-.295.295-.605.295l.213-3.053 5.56-5.023c.242-.213-.054-.333-.373-.121l-6.871 4.326-2.962-.924c-.643-.204-.657-.643.136-.953z"/></svg>`
 };
+
+const TINYASR_LANGUAGES = [
+  { value: 'auto', label: 'Auto-Detect (75 languages)' },
+  { value: 'en', label: 'English' },
+  { value: 'af', label: 'Afrikaans' },
+  { value: 'sq', label: 'Albanian' },
+  { value: 'am', label: 'Amharic' },
+  { value: 'ar', label: 'Arabic' },
+  { value: 'hy', label: 'Armenian' },
+  { value: 'as', label: 'Assamese' },
+  { value: 'az', label: 'Azerbaijani' },
+  { value: 'ba', label: 'Bashkir' },
+  { value: 'be', label: 'Belarusian' },
+  { value: 'bn', label: 'Bengali' },
+  { value: 'bs', label: 'Bosnian' },
+  { value: 'bg', label: 'Bulgarian' },
+  { value: 'my', label: 'Burmese' },
+  { value: 'yue', label: 'Cantonese' },
+  { value: 'zh-Hans', label: 'Chinese (Simplified)' },
+  { value: 'zh-Hant', label: 'Chinese (Traditional)' },
+  { value: 'hr', label: 'Croatian' },
+  { value: 'cs', label: 'Czech' },
+  { value: 'da', label: 'Danish' },
+  { value: 'nl', label: 'Dutch' },
+  { value: 'et', label: 'Estonian' },
+  { value: 'fi', label: 'Finnish' },
+  { value: 'fr', label: 'French' },
+  { value: 'ka', label: 'Georgian' },
+  { value: 'de', label: 'German' },
+  { value: 'el', label: 'Greek' },
+  { value: 'gu', label: 'Gujarati' },
+  { value: 'he', label: 'Hebrew' },
+  { value: 'hi', label: 'Hindi' },
+  { value: 'hu', label: 'Hungarian' },
+  { value: 'is', label: 'Icelandic' },
+  { value: 'id', label: 'Indonesian' },
+  { value: 'it', label: 'Italian' },
+  { value: 'ja', label: 'Japanese (Kanji + Kana)' },
+  { value: 'ja-Hira', label: 'Japanese (Hiragana)' },
+  { value: 'ja-Kana', label: 'Japanese (Katakana)' },
+  { value: 'kn', label: 'Kannada' },
+  { value: 'kk', label: 'Kazakh' },
+  { value: 'km', label: 'Khmer' },
+  { value: 'ko', label: 'Korean' },
+  { value: 'ku-Kurmanji', label: 'Kurdish (Kurmanji)' },
+  { value: 'ku-Sorani', label: 'Kurdish (Sorani)' },
+  { value: 'ky', label: 'Kyrgyz' },
+  { value: 'lo', label: 'Lao' },
+  { value: 'lv', label: 'Latvian' },
+  { value: 'lt', label: 'Lithuanian' },
+  { value: 'mk', label: 'Macedonian' },
+  { value: 'ms', label: 'Malay' },
+  { value: 'ml', label: 'Malayalam' },
+  { value: 'mr', label: 'Marathi' },
+  { value: 'mn', label: 'Mongolian' },
+  { value: 'no-Bokmål', label: 'Norwegian (Bokmål)' },
+  { value: 'no-Nynorsk', label: 'Norwegian (Nynorsk)' },
+  { value: 'or', label: 'Odia' },
+  { value: 'fa', label: 'Persian' },
+  { value: 'pl', label: 'Polish' },
+  { value: 'pt', label: 'Portuguese' },
+  { value: 'pa', label: 'Punjabi' },
+  { value: 'ro', label: 'Romanian' },
+  { value: 'ru', label: 'Russian' },
+  { value: 'sr', label: 'Serbian (Cyrillic)' },
+  { value: 'sr_latn', label: 'Serbian (Latin)' },
+  { value: 'si', label: 'Sinhala' },
+  { value: 'sk', label: 'Slovak' },
+  { value: 'sl', label: 'Slovenian' },
+  { value: 'es', label: 'Spanish' },
+  { value: 'sv', label: 'Swedish' },
+  { value: 'tg', label: 'Tajik' },
+  { value: 'ta', label: 'Tamil' },
+  { value: 'tt', label: 'Tatar' },
+  { value: 'te', label: 'Telugu' },
+  { value: 'th', label: 'Thai' },
+  { value: 'tr', label: 'Turkish' },
+  { value: 'tk', label: 'Turkmen' },
+  { value: 'uk', label: 'Ukrainian' },
+  { value: 'ur', label: 'Urdu' },
+  { value: 'uz-Latn', label: 'Uzbek (Latin)' },
+  { value: 'uz-Latin-Russian', label: 'Uzbek (Mixed)' },
+  { value: 'uz-Cyrl', label: 'Uzbek (Cyrillic)' },
+  { value: 'vi', label: 'Vietnamese' }
+];
 
 const INDIC_TRANSCRIBE_LANGUAGES = [
   { value: 'hi', label: 'Hindi (hi)' },
@@ -828,6 +914,19 @@ const MODEL_FAMILIES_DEF = [
       { label: 'Malayalam Plus', id: 'adalat-medium-ml-high-lr' },
       { label: 'Malayalam Light', id: 'adalat-small-ml-high-lr' },
       { label: 'Malayalam Balanced', id: 'adalat-small-ml-rmft' },
+    ]
+  },
+  {
+    familyId: 'telegram-tinyasr',
+    type: 'whisper',
+    name: 'Telegram TinyASR',
+    provider: 'Telegram',
+    iconKey: 'telegram',
+    iconClass: 'provider-telegram',
+    description: 'Ultra-fast INT4 ASR (~76 MB core with English & Malayalam). Other languages auto-download on demand when detected.',
+    variantMatcher: (m) => m.id === 'telegram-tinyasr',
+    variants: [
+      { label: 'INT4 (75 Languages)', id: 'telegram-tinyasr' }
     ]
   },
   {
@@ -922,6 +1021,19 @@ const MODEL_FAMILIES_DEF = [
     variantMatcher: (m) => m.id === 'gemma4-e2b-audio',
     variants: [
       { label: 'Standard', id: 'gemma4-e2b-audio' }
+    ]
+  },
+  {
+    familyId: 'horizon-punct',
+    type: 'llm',
+    name: 'Horizon Punctuation & Case',
+    provider: 'Horizon Labs',
+    iconKey: 'hf',
+    iconClass: 'provider-hf',
+    description: 'Ultra-fast (~25 ms) INT8 ONNX punctuation & truecasing for 88 languages including Malayalam & English. Runs with zero LLM hallucination.',
+    variantMatcher: (m) => m.id === 'horizon-punct-small',
+    variants: [
+      { label: 'INT8 ONNX (88 Languages)', id: 'horizon-punct-small' }
     ]
   },
   {
@@ -1299,6 +1411,18 @@ export async function setupModelsSettings() {
           </div>
         ` : '';
 
+        const tinyASRLang = cfg?.tinyasr_language || 'auto';
+        const tinyASROptionsHtml = (fam.familyId === 'telegram-tinyasr' && mode === 'downloaded') ? `
+          <div class="gemma-options-row tinyasr-options-row" style="padding-top: 10px; border-top: 1px solid var(--border); display: flex; flex-direction: row; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: flex-start;">
+            <div class="model-variant-selector-row" style="margin: 0;">
+              <span class="model-variant-selector-label" style="min-width: auto;">Language</span>
+              <select class="tinyASRLangSelect" style="background: var(--bg-elevated, #1a1a1a); color: var(--text-primary, #fff); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; outline: none;">
+                ${TINYASR_LANGUAGES.map(l => `<option value="${escapeHtml(l.value)}" ${tinyASRLang === l.value ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+        ` : '';
+
         card.innerHTML = `
           <div class="model-family-header">
             <div class="model-family-identity">
@@ -1320,6 +1444,7 @@ export async function setupModelsSettings() {
             ${(layer1Html || layer2Html) ? `<div class="model-variant-toolbar">${layer1Html}${layer2Html}</div>` : ''}
             ${gemmaOptionsHtml}
             ${indicOptionsHtml}
+            ${tinyASROptionsHtml}
 
             <div class="model-variant-details-bar">
               <div class="model-variant-meta">
@@ -1530,6 +1655,17 @@ export async function setupModelsSettings() {
             if (window.go?.main?.SettingsApp?.SetIndicTranscribeLanguage) {
               await window.go.main.SettingsApp.SetIndicTranscribeLanguage(indicLangSelect.value);
               showToast(`Indic-Transcribe language set to ${indicLangSelect.options[indicLangSelect.selectedIndex]?.text || indicLangSelect.value}`, 'success', 2000);
+            }
+          };
+        }
+
+        const tinyASRLangSelect = card.querySelector('.tinyASRLangSelect');
+        if (tinyASRLangSelect) {
+          tinyASRLangSelect.onchange = async (e) => {
+            e.stopPropagation();
+            if (window.go?.main?.SettingsApp?.SetTinyASRLanguage) {
+              await window.go.main.SettingsApp.SetTinyASRLanguage(tinyASRLangSelect.value);
+              showToast(`Telegram TinyASR language set to ${tinyASRLangSelect.options[tinyASRLangSelect.selectedIndex]?.text || tinyASRLangSelect.value}`, 'success', 2000);
             }
           };
         }

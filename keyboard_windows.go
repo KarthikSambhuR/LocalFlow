@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	vkF23    = 0x86
-	vkLShift = 0xa0
+	vkF23                  = 0x86
+	vkLShift               = 0xa0
 	// Unassigned key used to prevent a modifier-only chord opening Start.
-	vkMenuMask = 0xe8
+	vkMenuMask             = 0xe8
+	reconcileMissThreshold = 4
 )
 
 type keyEvent struct{ active, cancel bool }
@@ -22,6 +23,7 @@ type keyEvent struct{ active, cancel bool }
 type shortcutState struct {
 	cfg             keyboardShortcutConfig
 	held            map[uint16]time.Time
+	missCounts      map[uint16]int
 	suppressed      map[uint16]bool
 	active, blocked bool
 	winNeedsMask    bool
@@ -35,6 +37,7 @@ func (s *shortcutState) configure(cfg keyboardShortcutConfig) bool {
 	s.cfg = cfg
 	s.active, s.blocked, s.winNeedsMask = false, false, false
 	s.held = make(map[uint16]time.Time)
+	s.missCounts = make(map[uint16]int)
 	// Still consume the matching release if settings changed mid-Copilot.
 	if s.suppressed == nil {
 		s.suppressed = make(map[uint16]bool)
@@ -85,6 +88,9 @@ func (s *shortcutState) handle(k uint16, down bool, now time.Time) (d keyDecisio
 		d.consume = true
 	}
 	if down {
+		if s.missCounts != nil {
+			delete(s.missCounts, k)
+		}
 		if _, repeat := s.held[k]; repeat {
 			d.active = s.active
 			return
@@ -92,6 +98,9 @@ func (s *shortcutState) handle(k uint16, down bool, now time.Time) (d keyDecisio
 		s.held[k] = now
 	} else {
 		delete(s.held, k)
+		if s.missCounts != nil {
+			delete(s.missCounts, k)
+		}
 	}
 	// Ctrl+Win+another key belongs to Windows. Do not resume dictation
 	// when only the extra key is released or repeats.
@@ -129,11 +138,37 @@ func (s *shortcutState) handle(k uint16, down bool, now time.Time) (d keyDecisio
 }
 
 // Poll only for missing releases. Never infer a new press from async state.
-// The hook runs before Windows commits a fresh press, so allow settling time.
+// Requires reconcileMissThreshold consecutive missed polls before synthesizing
+// a release so transient GetAsyncKeyState glitches or brief UIPI/focus shifts
+// never cut off an active dictation while the user is still holding the chord.
 func (s *shortcutState) reconcile(now time.Time, isDown func(uint16) bool) bool {
+	if s.missCounts == nil {
+		s.missCounts = make(map[uint16]int)
+	}
+	isKeyOrSiblingDown := func(k uint16) bool {
+		if isDown(k) {
+			return true
+		}
+		if isCtrlRawcode(k) {
+			return isDown(vkLControl) || isDown(vkRControl)
+		}
+		if isWinRawcode(k) {
+			return isDown(vkLWin) || isDown(vkRWin)
+		}
+		return false
+	}
 	wasActive := s.active
 	for k, since := range s.held {
-		if !s.suppressed[k] && now.Sub(since) >= 150*time.Millisecond && !isDown(k) {
+		if s.suppressed[k] || now.Sub(since) < 150*time.Millisecond {
+			continue
+		}
+		if isKeyOrSiblingDown(k) {
+			delete(s.missCounts, k)
+			continue
+		}
+		s.missCounts[k]++
+		if s.missCounts[k] >= reconcileMissThreshold {
+			fmt.Printf("[Keyboard] Reconciled missing release for vk=0x%X after %d missed polls\n", k, s.missCounts[k])
 			s.handle(k, false, now)
 		}
 	}
