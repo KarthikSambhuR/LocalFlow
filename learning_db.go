@@ -32,6 +32,7 @@ type AppStylePrefs struct {
 var (
 	learningCacheMu       sync.RWMutex
 	learningCacheLoaded   bool
+	learningCacheDataVer  int64
 	learnedByWrongNorm    map[string][]LearnedCorrection
 	learnedByPhoneticKey  map[string][]LearnedCorrection
 	learnedMaxWrongWords  int
@@ -42,6 +43,7 @@ var (
 func invalidateLearningCache() {
 	learningCacheMu.Lock()
 	learningCacheLoaded = false
+	learningCacheDataVer = 0
 	learnedByWrongNorm = nil
 	learnedByPhoneticKey = nil
 	learnedHotwordsCache = nil
@@ -98,8 +100,10 @@ func initLearningTables(database *sql.DB) error {
 }
 
 func ensureLearningCacheLoaded() {
+	curVer := currentSQLiteDataVersion()
+
 	learningCacheMu.RLock()
-	if learningCacheLoaded {
+	if learningCacheLoaded && curVer != 0 && curVer == learningCacheDataVer {
 		learningCacheMu.RUnlock()
 		return
 	}
@@ -182,6 +186,7 @@ func ensureLearningCacheLoaded() {
 	learnedMaxWrongWords = maxWords
 	learnedHotwordsCache = hotwords
 	learnedStyleCache = styles
+	learningCacheDataVer = curVer
 	learningCacheLoaded = true
 	learningCacheMu.Unlock()
 }

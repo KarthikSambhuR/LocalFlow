@@ -18,23 +18,38 @@ type VoiceSnippet struct {
 }
 
 var (
-	snippetCacheMu     sync.RWMutex
-	snippetCacheLoaded bool
-	snippetByNorm      map[string]VoiceSnippet
-	snippetMaxWords    int
+	snippetCacheMu      sync.RWMutex
+	snippetCacheLoaded  bool
+	snippetCacheDataVer int64
+	snippetByNorm       map[string]VoiceSnippet
+	snippetMaxWords     int
 )
 
 func invalidateSnippetCache() {
 	snippetCacheMu.Lock()
 	snippetCacheLoaded = false
+	snippetCacheDataVer = 0
 	snippetByNorm = nil
 	snippetMaxWords = 0
 	snippetCacheMu.Unlock()
 }
 
+func currentSQLiteDataVersion() int64 {
+	if db == nil {
+		return 0
+	}
+	var ver int64
+	if err := db.QueryRow(`PRAGMA data_version`).Scan(&ver); err != nil {
+		return 0
+	}
+	return ver
+}
+
 func ensureSnippetCacheLoaded() {
+	curVer := currentSQLiteDataVersion()
+
 	snippetCacheMu.RLock()
-	if snippetCacheLoaded {
+	if snippetCacheLoaded && curVer != 0 && curVer == snippetCacheDataVer {
 		snippetCacheMu.RUnlock()
 		return
 	}
@@ -69,6 +84,7 @@ func ensureSnippetCacheLoaded() {
 	snippetCacheMu.Lock()
 	snippetByNorm = byNorm
 	snippetMaxWords = maxW
+	snippetCacheDataVer = curVer
 	snippetCacheLoaded = true
 	snippetCacheMu.Unlock()
 }
