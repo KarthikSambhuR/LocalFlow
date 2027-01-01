@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	AppVersion = "v1.8.1"
+	AppVersion = "v1.9.0"
 	GithubRepo = "KarthikSambhuR/LocalFlow"
 )
 

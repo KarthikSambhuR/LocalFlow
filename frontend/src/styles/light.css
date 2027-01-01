@@ -334,10 +334,10 @@
 }
 
 [data-theme="light"] .level-0 { background: #E8ECF2; }
-[data-theme="light"] .level-1 { background: #CBD5E1; }
-[data-theme="light"] .level-2 { background: #94A3B8; }
-[data-theme="light"] .level-3 { background: #475569; }
-[data-theme="light"] .level-4 { background: #0F172A; }
+[data-theme="light"] .level-1 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.24); }
+[data-theme="light"] .level-2 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.48); }
+[data-theme="light"] .level-3 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.72); }
+[data-theme="light"] .level-4 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.96); }
 
 /* ── Settings Advanced Drawer & Mapping Bar ── */
 [data-theme="light"] .settings-advanced-drawer {

@@ -143,23 +143,10 @@ export async function setupLLM() {
 
   const updateSubsettingsVisibility = async () => {
     const show = toggle.checked;
-    const currentCfg = window.go?.main?.SettingsApp
-      ? await window.go.main.SettingsApp.GetConfig()
-      : null;
-    const activeModel = currentCfg ? currentCfg.active_model : '';
-    const isConformer = activeModel === 'indicconformer.int8.onnx' || activeModel === 'indicconformer.fp32.onnx';
-    const activeLLM = currentCfg ? currentCfg.llm_active_model : '';
-    const isSarvam = activeLLM === 'sarvam-1-Q4_K_M.gguf';
-    const showManglish = show && isConformer && !isSarvam;
 
     document.querySelectorAll('.llm-choice-setting').forEach(el => {
-      if (el.id === 'llmManglishSelection') {
-        el.classList.toggle('visible', showManglish);
-      } else {
-        el.classList.toggle('visible', show);
-      }
+      el.classList.toggle('visible', show);
     });
-
   };
 
   const setActiveOption = (options, value) => {
@@ -172,7 +159,7 @@ export async function setupLLM() {
 
   if (cfg) {
     toggle.checked = cfg.llm_enabled || false;
-    setActiveOption(modeOptions, cfg.llm_refinement_mode || 'low');
+    setActiveOption(modeOptions, cfg.llm_refinement_mode || 'medium');
     setActiveOption(toneOptions, cfg.llm_tone || 'auto');
     if (thinkingToggle) {
       thinkingToggle.checked = cfg.llm_enable_thinking || false;
@@ -1443,6 +1430,11 @@ export async function setupModelsSettings() {
           `;
         }
 
+        const tinyASRSpoken = (Array.isArray(cfg?.tinyasr_spoken_languages) && cfg.tinyasr_spoken_languages.length > 0)
+          ? cfg.tinyasr_spoken_languages
+          : ['en', 'ml'];
+        const speaksMalayalam = tinyASRSpoken.includes('ml');
+
         const gemmaLang = cfg?.gemma_audio_language || 'auto';
         const gemmaManglish = cfg?.gemma_audio_manglish || false;
         const gemmaOptionsHtml = (fam.familyId === 'gemma4-audio' && mode === 'downloaded') ? `
@@ -1453,13 +1445,15 @@ export async function setupModelsSettings() {
                 ${GEMMA_AUDIO_LANGUAGES.map(l => `<option value="${escapeHtml(l.value)}" ${gemmaLang === l.value ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
               </select>
             </div>
-            <div class="model-variant-selector-row" style="margin: 0; gap: 10px;">
-              <span class="model-variant-selector-label" style="min-width: auto;" title="Write Malayalam speech in Latin/English script (Manglish)">Manglish</span>
-              <label class="toggle-switch" title="Write Malayalam speech in Latin/English script (Manglish)">
-                <input type="checkbox" id="gemmaAudioManglishToggle" ${gemmaManglish ? 'checked' : ''}>
-                <span class="toggle-track"></span>
-              </label>
-            </div>
+            ${speaksMalayalam ? `
+              <div class="model-variant-selector-row" style="margin: 0; gap: 10px;">
+                <span class="model-variant-selector-label" style="min-width: auto;" title="Write Malayalam speech in Latin/English script (Manglish)">Manglish</span>
+                <label class="toggle-switch" title="Write Malayalam speech in Latin/English script (Manglish)">
+                  <input type="checkbox" id="gemmaAudioManglishToggle" ${gemmaManglish ? 'checked' : ''}>
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+            ` : ''}
           </div>
         ` : '';
 
@@ -1486,9 +1480,6 @@ export async function setupModelsSettings() {
           </div>
         ` : '';
 
-        const tinyASRSpoken = (Array.isArray(cfg?.tinyasr_spoken_languages) && cfg.tinyasr_spoken_languages.length > 0)
-          ? cfg.tinyasr_spoken_languages
-          : ['en', 'ml'];
         const tinyASRLabelMap = Object.fromEntries(TINYASR_LANGUAGES.map(l => [l.value, l.label]));
         const tinyASRAvailableToAdd = TINYASR_LANGUAGES.filter(l => l.value !== 'auto' && !tinyASRSpoken.includes(l.value));
         const hasENML = tinyASRSpoken.includes('en') && tinyASRSpoken.includes('ml');
@@ -1520,7 +1511,7 @@ export async function setupModelsSettings() {
                   <span class="model-variant-selector-label" style="min-width: auto; font-size: 12px;" title="Output Malayalam speech in natural WhatsApp-style Latin letters (Manglish)">Manglish</span>
                   <label class="toggle-switch" title="Write Malayalam speech in natural conversational Latin letters (Manglish)">
                     <input type="checkbox" class="tinyASRManglishToggle" ${cfg?.manglish_enabled ? 'checked' : ''} />
-                    <span class="toggle-slider"></span>
+                    <span class="toggle-track"></span>
                   </label>
                 </div>
               ` : ''}

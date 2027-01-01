@@ -100,6 +100,7 @@ type Config struct {
 	TinyASRLanguage                  string   `json:"tinyasr_language"`
 	TinyASRSpokenLanguages           []string `json:"tinyasr_spoken_languages"`
 	TinyASRSpokenLanguagesConfigured bool     `json:"tinyasr_spoken_languages_configured"`
+	PerformanceMode                  string   `json:"performance_mode"`
 	PunctModelEnabled                bool     `json:"punct_model_enabled"`
 
 	// Meeting-specific model configurations (independent of user dictation settings)
@@ -131,7 +132,7 @@ func loadConfig() Config {
 		SelectedGPU:                "Default",
 		LLMEnabled:                 false,
 		LLMActiveModel:             "Qwen3-0.6B-UD-Q4_K_XL.gguf",
-		LLMRefinementMode:          "low",
+		LLMRefinementMode:          "medium",
 		LLMTone:                    "auto",
 		LLMContextSize:             4096,
 		LLMEnableThinking:          false,
@@ -155,6 +156,7 @@ func loadConfig() Config {
 		IndicTranscribeLanguage:    "hi",
 		TinyASRLanguage:            "auto",
 		TinyASRSpokenLanguages:     []string{"en", "ml"},
+		PerformanceMode:            "balanced",
 		PunctModelEnabled:          true,
 		MeetingModel:               "ggml-tiny.en.bin",
 		MeetingBilingual:           false,
@@ -278,6 +280,9 @@ func loadConfig() Config {
 	if len(cfg.TinyASRSpokenLanguages) == 0 {
 		cfg.TinyASRSpokenLanguages = []string{"en", "ml"}
 	}
+	if cfg.PerformanceMode == "" {
+		cfg.PerformanceMode = "balanced"
+	}
 	if cfg.BilingualConformerModel == "" {
 		cfg.BilingualConformerModel = "indicconformer.int8.onnx"
 	}
@@ -300,7 +305,7 @@ func normalizeLLMRefinementMode(mode string) string {
 	case "minimal", "low", "medium", "high":
 		return strings.ToLower(strings.TrimSpace(mode))
 	default:
-		return "low"
+		return "medium"
 	}
 }
 

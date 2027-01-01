@@ -60,6 +60,7 @@ export namespace main {
 	    tinyasr_language: string;
 	    tinyasr_spoken_languages: string[];
 	    tinyasr_spoken_languages_configured: boolean;
+	    performance_mode: string;
 	    punct_model_enabled: boolean;
 	    meeting_model: string;
 	    meeting_bilingual: boolean;
@@ -118,6 +119,7 @@ export namespace main {
 	        this.tinyasr_language = source["tinyasr_language"];
 	        this.tinyasr_spoken_languages = source["tinyasr_spoken_languages"];
 	        this.tinyasr_spoken_languages_configured = source["tinyasr_spoken_languages_configured"];
+	        this.performance_mode = source["performance_mode"];
 	        this.punct_model_enabled = source["punct_model_enabled"];
 	        this.meeting_model = source["meeting_model"];
 	        this.meeting_bilingual = source["meeting_bilingual"];
@@ -146,6 +148,34 @@ export namespace main {
 	        this.path = source["path"];
 	        this.installed = source["installed"];
 	        this.url = source["url"];
+	    }
+	}
+	export class HardwareProfile {
+	    cpu_cores: number;
+	    ram_gb: number;
+	    gpu_name: string;
+	    integrated_gpu: string;
+	    is_discrete_gpu: boolean;
+	    tier: string;
+	    recommended_mode: string;
+	    recommended_model: string;
+	    summary: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HardwareProfile(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.cpu_cores = source["cpu_cores"];
+	        this.ram_gb = source["ram_gb"];
+	        this.gpu_name = source["gpu_name"];
+	        this.integrated_gpu = source["integrated_gpu"];
+	        this.is_discrete_gpu = source["is_discrete_gpu"];
+	        this.tier = source["tier"];
+	        this.recommended_mode = source["recommended_mode"];
+	        this.recommended_model = source["recommended_model"];
+	        this.summary = source["summary"];
 	    }
 	}
 	export class LearnedCorrection {

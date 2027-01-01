@@ -246,12 +246,12 @@
   opacity: 0.12;
 }
 
-/* Heatmap Levels (Monochrome T3/Antigravity graduated intensity) */
+/* Heatmap Levels (Accent-driven graduated intensity) */
 .level-0 { background: rgba(255, 255, 255, 0.05); }
-.level-1 { background: rgba(255, 255, 255, 0.16); }
-.level-2 { background: rgba(255, 255, 255, 0.34); }
-.level-3 { background: rgba(255, 255, 255, 0.58); }
-.level-4 { background: rgba(255, 255, 255, 0.90); }
+.level-1 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.26); }
+.level-2 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.48); }
+.level-3 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.72); }
+.level-4 { background: rgba(var(--brand-rgb, 59, 130, 246), 0.96); }
 
 .calendar-legend {
   display: flex;

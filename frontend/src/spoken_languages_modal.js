@@ -116,15 +116,8 @@ export function openSpokenLanguagesModal(opts = {}) {
     <div class="slm-card">
       <div class="slm-header">
         <div class="slm-title-row">
-          <div class="slm-icon-badge" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="10"/>
-              <path d="M2 12h20"/>
-              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-            </svg>
-          </div>
           <div>
-            <h2 class="slm-title">Which languages do you speak?</h2>
+            <h2 class="slm-title">Languages you speak</h2>
             <p class="slm-subtitle">LocalFlow only detects and downloads packs for the languages you choose.</p>
           </div>
         </div>
@@ -152,6 +145,17 @@ export function openSpokenLanguagesModal(opts = {}) {
 
       <div class="slm-grid-scroll" id="slmGridScroll"></div>
 
+      <div class="slm-manglish-row" id="slmManglishRow" style="display: none;">
+        <div class="slm-manglish-text">
+          <span class="slm-manglish-title">Manglish Output</span>
+          <span class="slm-manglish-desc">Write Malayalam speech naturally in English letters</span>
+        </div>
+        <label class="toggle-switch">
+          <input type="checkbox" id="slmManglishToggle" />
+          <span class="toggle-track"></span>
+        </label>
+      </div>
+
       <div class="slm-footer">
         <span class="slm-count" id="slmCountLabel"></span>
         <div class="slm-footer-actions">
@@ -177,15 +181,28 @@ export function openSpokenLanguagesModal(opts = {}) {
   const saveBtn = overlay.querySelector('#slmSaveBtn');
   const cancelBtn = overlay.querySelector('#slmCancelBtn');
   const closeBtn = overlay.querySelector('.slm-close-btn');
+  const manglishRow = overlay.querySelector('#slmManglishRow');
+  const manglishToggle = overlay.querySelector('#slmManglishToggle');
+
+  if (manglishToggle && window.go?.main?.SettingsApp?.GetConfig) {
+    window.go.main.SettingsApp.GetConfig()
+      .then(cfg => {
+        if (cfg) manglishToggle.checked = Boolean(cfg.manglish_enabled);
+      })
+      .catch(() => {});
+  }
 
   let query = '';
   let saving = false;
 
   function renderSelectedBar() {
     const arr = Array.from(selected);
+    if (manglishRow) {
+      manglishRow.style.display = selected.has('ml') ? 'flex' : 'none';
+    }
     if (arr.length === 0) {
-      chipsEl.innerHTML = `<span class="slm-empty-chips">Pick at least one language below</span>`;
-      statusEl.innerHTML = `<span class="slm-status-dot slm-dot-warn"></span><span>No language selected</span>`;
+      chipsEl.innerHTML = `<span class="slm-empty-chips">Select at least one language below</span>`;
+      statusEl.textContent = '';
       countLabel.textContent = '0 selected';
       return;
     }
@@ -216,11 +233,11 @@ export function openSpokenLanguagesModal(opts = {}) {
     const hasML = selected.has('ml');
     if (arr.length === 1) {
       const name = LANG_BY_CODE[arr[0]]?.name || arr[0];
-      statusEl.innerHTML = `<span class="slm-status-dot"></span><span>Locked to ${escapeHtml(name)} · Zero misdetection</span>`;
+      statusEl.textContent = `Locked to ${name}`;
     } else if (hasEN && hasML) {
-      statusEl.innerHTML = `<span class="slm-status-dot slm-dot-pulse"></span><span>Auto-detect + Native Manglish code-mixing</span>`;
+      statusEl.textContent = `Auto-detect with English & Malayalam code-mixing`;
     } else {
-      statusEl.innerHTML = `<span class="slm-status-dot"></span><span>Auto-detecting strictly among ${arr.length} languages</span>`;
+      statusEl.textContent = `Auto-detect among ${arr.length} selected languages`;
     }
 
     countLabel.textContent = `${arr.length} ${arr.length === 1 ? 'language' : 'languages'} selected`;
@@ -322,6 +339,9 @@ export function openSpokenLanguagesModal(opts = {}) {
       let updated = langs;
       if (window.go?.main?.SettingsApp?.SetTinyASRSpokenLanguages) {
         updated = await window.go.main.SettingsApp.SetTinyASRSpokenLanguages(langs);
+      }
+      if (manglishToggle && window.go?.main?.SettingsApp?.SetManglishEnabled) {
+        await window.go.main.SettingsApp.SetManglishEnabled(selected.has('ml') ? manglishToggle.checked : false);
       }
       saveBtn.classList.add('slm-btn-saved');
       saveBtn.innerHTML = `

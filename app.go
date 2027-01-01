@@ -1781,21 +1781,42 @@ func (a *App) transcribe() {
 		if cfg.PhoneticDictEnabled {
 			result = ApplyPhoneticDictionaryWithConfidence(result, combinedDict, confProfile)
 		}
-		// Neural + Aksharantar style-adaptive Manglish conversion (<3 ms, works offline with zero LLM hallucination)
+		// Neural + Aksharantar + 6-dimension Style DNA Manglish conversion (<3 ms, offline)
+		var manglishOrigins map[string]bool
 		if cfg.ManglishEnabled && hasMalayalamScript(result) {
-			result = ConvertToNaturalManglish(result, cfg)
+			result, manglishOrigins = ConvertToNaturalManglishWithOrigins(result, cfg)
+			// Use transliterated Manglish as the raw baseline so Home's Diff view shows only
+			// actual LLM/polish edits rather than marking every Malayalam word red -> green.
+			rawResult = result
 			convertedToManglish = true
 		}
 		if cfg.SelfLearningEnabled {
 			result, appliedLearned = ApplyLearnedPersonalizationWithConfidence(result, activeAppCtx.Category, confProfile)
 		}
+		_ = manglishOrigins
+		// Store origins on local scope for Layer 3 LLM guardrail below
+		if convertedToManglish && len(manglishOrigins) > 0 && !isBlank && cfg.LLMEnabled && !shouldSkipS1Mini(result, cfg, useConformer) {
+			runtime.EventsEmit(a.ctx, "recording-state", "refining")
+			llmStart := time.Now()
+			if port := a.waitForLLMServerPort(15 * time.Second); port > 0 {
+				url := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
+				prompt := dictationPrompt(cfg, useConformer, effectiveDict, result) + appContextHint + confProfile.BuildLLMConfidenceHint(result)
+				preLLM := result
+				refined, err := refineTextWithLLMOptions(result, url, prompt, cfg.LLMEnableThinking, confProfile, false)
+				if err != nil {
+					fmt.Printf("Manglish LLM polish failed: %v. Keeping Manglish transcript.\n", err)
+				} else {
+					result = GuardManglishLLMOutput(preLLM, refined, manglishOrigins)
+					if cfg.PhoneticDictEnabled {
+						result = ApplyExactDictionaryPolish(result, combinedDict)
+					}
+				}
+			}
+			llmTimeUs = time.Since(llmStart).Microseconds()
+		}
 	}
-	if !isBlank && cfg.LLMEnabled {
-		if convertedToManglish {
-			// Dedicated neural+lexicon Manglish engine already converted Malayalam accurately;
-			// skip general-purpose LLM so it cannot hallucinate English lookalikes (e.g. Machane -> Machine).
-			fmt.Println("[LLM] Skipping general LLM after dedicated Manglish conversion to prevent English hallucinations")
-		} else if shouldSkipS1Mini(result, cfg, useConformer) {
+	if !isBlank && cfg.LLMEnabled && !convertedToManglish {
+		if shouldSkipS1Mini(result, cfg, useConformer) {
 			fmt.Println("[LLM] Skipping English-only S1-Mini for non-English/code-mixed/Manglish transcript")
 		} else {
 			runtime.EventsEmit(a.ctx, "recording-state", "refining")

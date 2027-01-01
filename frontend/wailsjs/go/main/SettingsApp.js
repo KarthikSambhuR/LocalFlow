@@ -78,6 +78,10 @@ export function GetGPUDevices() {
   return window['go']['main']['SettingsApp']['GetGPUDevices']();
 }
 
+export function GetHardwareProfile() {
+  return window['go']['main']['SettingsApp']['GetHardwareProfile']();
+}
+
 export function GetInitialRoute() {
   return window['go']['main']['SettingsApp']['GetInitialRoute']();
 }
@@ -264,6 +268,10 @@ export function SetManglishExamples(arg1, arg2, arg3, arg4, arg5) {
 
 export function SetMicrophone(arg1) {
   return window['go']['main']['SettingsApp']['SetMicrophone'](arg1);
+}
+
+export function SetPerformanceMode(arg1) {
+  return window['go']['main']['SettingsApp']['SetPerformanceMode'](arg1);
 }
 
 export function SetPhoneticDictEnabled(arg1) {

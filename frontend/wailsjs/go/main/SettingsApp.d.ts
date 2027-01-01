@@ -40,6 +40,8 @@ export function GetExtensionPath():Promise<string>;
 
 export function GetGPUDevices():Promise<Array<string>>;
 
+export function GetHardwareProfile():Promise<main.HardwareProfile>;
+
 export function GetInitialRoute():Promise<string>;
 
 export function GetInstalledBrowsers():Promise<Array<main.DetectedBrowser>>;
@@ -133,6 +135,8 @@ export function SetManglishEnabled(arg1:boolean):Promise<void>;
 export function SetManglishExamples(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<void>;
 
 export function SetMicrophone(arg1:string):Promise<void>;
+
+export function SetPerformanceMode(arg1:string):Promise<main.Config>;
 
 export function SetPhoneticDictEnabled(arg1:boolean):Promise<void>;
 

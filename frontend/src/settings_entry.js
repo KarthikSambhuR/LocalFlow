@@ -26,6 +26,15 @@ import {
 } from './settings_handlers.js';
 import { setupMeetingsTab } from './meetings_handler.js';
 import { setupSpokenLanguagesPrompt } from './spoken_languages_modal.js';
+import {
+  setupAccentTheme,
+  updateSidebarIndicator,
+  refreshSpokenAndModeUI,
+  setupHomeTopbar,
+  setupPerformanceAndSettingsNav,
+  setupMeetingsGearPopover,
+  setupVocabularyStrip
+} from './revamp_controllers.js';
 
 function setupWindowTitlebar() {
   const titlebar = document.getElementById('windowTitlebar');
@@ -76,7 +85,7 @@ function setupUpdater() {
           notification.style.display = 'block';
           if (progressContainer) progressContainer.style.display = 'none';
           btn.style.display = 'flex';
-          return; // Terminal state until restart
+          return;
         } else {
           notification.style.display = 'none';
         }
@@ -148,7 +157,7 @@ function setupTheme() {
 }
 
 function setupKeyboardShortcuts(switchSection) {
-  const sectionOrder = ['home', 'meetings', 'insights', 'dictionary', 'manglish', 'models', 'settings'];
+  const sectionOrder = ['home', 'meetings', 'insights', 'vocabulary', 'settings'];
   document.addEventListener('keydown', (e) => {
     const tag = document.activeElement?.tagName;
     const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable;
@@ -186,7 +195,7 @@ function setupKeyboardShortcuts(switchSection) {
       return;
     }
 
-    if ((e.ctrlKey || e.metaKey) && e.key >= '1' && e.key <= '7') {
+    if ((e.ctrlKey || e.metaKey) && e.key >= '1' && e.key <= '5') {
       e.preventDefault();
       const idx = parseInt(e.key, 10) - 1;
       if (sectionOrder[idx]) switchSection(sectionOrder[idx]);
@@ -196,43 +205,81 @@ function setupKeyboardShortcuts(switchSection) {
 
 export async function initSettingsApp() {
   setupTheme();
+  setupAccentTheme();
   setupWindowTitlebar();
   setupGlobalToggle();
   setupUpdater();
+  setupMeetingsGearPopover();
+  setupVocabularyStrip((key) => {
+    if (key === 'style') setupManglishPersonalization();
+    else setupDictionary();
+  });
 
   const navItems = settingsModal.querySelectorAll('.nav-item');
   const sections = settingsModal.querySelectorAll('.section');
   const sectionTitle = settingsModal.querySelector('.section-title');
+  let initialNavAligned = false;
 
-  function switchSection(target) {
+  function switchSection(rawTarget) {
+    let target = rawTarget || 'home';
+    if (target === 'dictionary' || target === 'manglish') target = 'vocabulary';
+    if (target === 'models') target = 'advanced';
+
+    const sidebarKey = target === 'advanced' ? 'settings' : target;
+    let activeNavEl = null;
+
     navItems.forEach(i => {
-      const isTarget = i.getAttribute('data-section') === target;
+      const isTarget = i.getAttribute('data-section') === sidebarKey;
       i.classList.toggle('active', isTarget);
-      if (isTarget) sectionTitle.textContent = i.textContent.trim();
+      if (isTarget) activeNavEl = i;
     });
+
+    if (target === 'advanced') {
+      sectionTitle.textContent = 'Advanced Settings';
+    } else if (activeNavEl) {
+      sectionTitle.textContent = activeNavEl.textContent.trim();
+    }
+
+    if (activeNavEl) {
+      requestAnimationFrame(() => {
+        updateSidebarIndicator(activeNavEl, initialNavAligned);
+        initialNavAligned = true;
+      });
+    }
+
     sections.forEach(s => s.classList.toggle('active', s.id === `sec-${target}`));
+
     if (target === 'home' || target === 'insights') {
       loadDashboard(target);
       if (target === 'home') {
+        refreshSpokenAndModeUI();
         requestAnimationFrame(() => updateGlobalToggleUI(false));
       }
     } else if (target === 'meetings') {
       setupMeetingsTab();
-    } else if (target === 'dictionary') {
+    } else if (target === 'vocabulary') {
       setupDictionary();
-    } else if (target === 'manglish') {
       setupManglishPersonalization();
-    } else if (target === 'models') {
+    } else if (target === 'settings') {
+      refreshSpokenAndModeUI();
+    } else if (target === 'advanced') {
       setupModelsSettings();
     }
   }
 
   navItems.forEach(item => item.addEventListener('click', () => switchSection(item.getAttribute('data-section'))));
+  window.addEventListener('resize', () => {
+    const active = settingsModal.querySelector('.nav-item.active');
+    if (active) updateSidebarIndicator(active, false);
+  });
+
   setupKeyboardShortcuts(switchSection);
+  setupHomeTopbar();
 
   settingsOverlay.classList.add('active');
   const route = await window.go.main.SettingsApp.GetInitialRoute();
   switchSection(route || 'home');
+
   setupAmp();
   setupLLM();
   setupProcessingEngine();
@@ -244,6 +291,12 @@ export async function initSettingsApp() {
   setupMicrophoneSettings();
   setupBilingualRouting();
   setupPillStylePicker();
+  setupPerformanceAndSettingsNav(switchSection);
   setupOnboarding();
   setupSpokenLanguagesPrompt();
+
+  const manglishToggle = document.getElementById('llmManglishToggle');
+  manglishToggle?.addEventListener('change', () => {
+    setTimeout(() => refreshSpokenAndModeUI(), 120);
+  });
 }

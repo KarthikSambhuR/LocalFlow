@@ -7,24 +7,30 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// ManglishStyle captures a user's personal Manglish typing accent inferred from
-// their ManglishExample1..5 sentences (and optional self-learning overrides).
+// ManglishStyle captures a user's personal 6-dimension Manglish typing DNA inferred
+// from their ManglishExample1..5 sentences (and optional self-learning overrides).
 type ManglishStyle struct {
-	DropTrailingU bool // true: "enikk", "ath", "und", "aan" | false: "enikku", "athu", "undu", "aanu"
-	DoubleLongA   bool // true: "naale", "varaan", "kaaryam" | false: "nale", "varan", "karyam"
-	SingleFinalK  bool // true: "enik", "namuk" | false: "enikk", "namukk"
+	DropTrailingU   bool // true: "enikk", "ath", "kond", "varunnath" | false: "enikku", "athu", "kondu"
+	DoubleLongA     bool // true: "naale", "varaan", "kaaryam" | false: "nale", "varan", "karyam"
+	SingleFinalK    bool // true: "enik", "namuk" | false: "enikk", "namukk"
+	ColloquialShort bool // true: "ippo", "enitt", "cheyilla" | false: "ippol", "ennittu", "cheyyukayilla"
+	RelaxGeminates  bool // true: "thane", "ayakum", "sredich" | false: "thanne", "ayakkum"
+	SplitCompounds  bool // true: split glued Malayalam sandhi compounds ("njan ith", "reethiyil alla")
 }
 
 // DefaultManglishStyle returns the most common casual WhatsApp/chat Manglish accent.
 func DefaultManglishStyle() ManglishStyle {
 	return ManglishStyle{
-		DropTrailingU: true,
-		DoubleLongA:   false,
-		SingleFinalK:  false,
+		DropTrailingU:   true,
+		DoubleLongA:     false,
+		SingleFinalK:    false,
+		ColloquialShort: true,
+		RelaxGeminates:  false,
+		SplitCompounds:  true,
 	}
 }
 
-// InferManglishStyle analyzes the user's ManglishExample1..5 to learn their personal typing accent.
+// InferManglishStyle analyzes the user's ManglishExample1..5 to learn their personal typing DNA.
 func InferManglishStyle(cfg Config) ManglishStyle {
 	all := strings.ToLower(strings.Join([]string{
 		cfg.ManglishExample1,
@@ -43,18 +49,19 @@ func InferManglishStyle(cfg Config) ManglishStyle {
 	var dropU, keepU int
 	var dblA, sglA int
 	var sglK, dblK int
+	var casualGem, strictGem int
 
 	for _, w := range words {
 		switch w {
-		case "enth", "enik", "enikk", "ath", "ith", "und", "aan", "inn", "namuk", "namukk", "avalk", "avalkk":
+		case "enth", "enik", "enikk", "ath", "ith", "und", "ond", "aan", "ann", "inn", "namuk", "namukk", "avalk", "avalkk", "kond", "varunnath", "nokkiyitt":
 			dropU++
-		case "enthu", "enikku", "athu", "ithu", "undu", "aanu", "innu", "namukku", "avalkku":
+		case "enthu", "enikku", "athu", "ithu", "undu", "aanu", "innu", "namukku", "avalkku", "kondu", "varunnathu", "nokkiyittu":
 			keepU++
 		}
 		switch w {
-		case "naale", "varaan", "kaaryam", "njaan", "cheyyaan", "pokaan", "povaan", "maathram", "aayirunnu":
+		case "naale", "varaan", "kaaryam", "njaan", "cheyyaan", "pokaan", "povaan", "maathram", "aayirunnu", "saadhanam":
 			dblA++
-		case "nale", "varan", "karyam", "njan", "cheyyan", "pokan", "povan", "mathram", "ayirunnu":
+		case "nale", "varan", "karyam", "njan", "cheyyan", "pokan", "povan", "mathram", "ayirunnu", "sadhanam":
 			sglA++
 		}
 		switch w {
@@ -62,6 +69,12 @@ func InferManglishStyle(cfg Config) ManglishStyle {
 			sglK++
 		case "enikk", "namukk", "avalkk", "avankk":
 			dblK++
+		}
+		switch w {
+		case "thane", "ayakum", "sredich", "sughavano", "varunundo", "manasilayilla", "manasilayi":
+			casualGem++
+		case "thanne", "ayakkum", "shradhichu", "sukhamano", "varunnundo", "manassilayilla":
+			strictGem++
 		}
 	}
 
@@ -77,6 +90,9 @@ func InferManglishStyle(cfg Config) ManglishStyle {
 	}
 	if sglK > dblK {
 		style.SingleFinalK = true
+	}
+	if casualGem > strictGem {
+		style.RelaxGeminates = true
 	}
 	return style
 }
@@ -413,17 +429,21 @@ func applyStyleToWord(w string, style ManglishStyle) string {
 			return "maathram"
 		}
 	}
-	return w
+	return applyAdaptiveStyleDNA(w, style)
 }
 
 // transliterateMalayalamWord converts a single Malayalam-script word into natural conversational Manglish
-// using a 4-tier cascade:
-//  1. Curated core conversational lexicon (accent-adapted)
-//  2. 45k AI4Bharat Aksharantar / Google Dakshina human-typed variant lexicon + personal accent reranker
-//  3. Neural BiGRU + Bahdanau Attention Char Seq2Seq (beam=4) + personal accent reranker
-//  4. Rule-based phonological fallback
+// using a 5-tier cascade:
+//  1. English loanword restoration ("ഓക്കെ" -> "okay", "റെഡി" -> "ready")
+//  2. Curated core conversational lexicon (accent-adapted)
+//  3. 45k AI4Bharat Aksharantar / Google Dakshina human-typed variant lexicon + personal accent reranker
+//  4. Neural BiGRU + Bahdanau Attention Char Seq2Seq (beam=4) + personal accent reranker
+//  5. Rule-based phonological fallback + 6-dimension Style DNA normalization
 func transliterateMalayalamWord(word string, style ManglishStyle) string {
 	word = malayalamChilluReplacer.Replace(norm.NFC.String(word))
+	if eng, ok := englishLoanwordMLMap[word]; ok {
+		return eng
+	}
 	if mapped, ok := conversationalManglishLexicon[word]; ok {
 		return applyStyleToWord(mapped, style)
 	}
@@ -434,7 +454,7 @@ func transliterateMalayalamWord(word string, style ManglishStyle) string {
 	if len(manglishHumanLex) > 0 {
 		if variants, ok := manglishHumanLex[word]; ok && len(variants) > 0 {
 			if best := rankManglishCandidates(variants, nil, style); best != "" {
-				return best
+				return applyStyleToWord(best, style)
 			}
 		}
 	}
@@ -443,7 +463,7 @@ func transliterateMalayalamWord(word string, style ManglishStyle) string {
 	if manglishSeq2Seq != nil {
 		if cands, scores := manglishSeq2Seq.beamDecode(word, 4); len(cands) > 0 {
 			if best := rankManglishCandidates(cands, scores, style); best != "" {
-				return best
+				return applyStyleToWord(best, style)
 			}
 		}
 	}
@@ -571,22 +591,35 @@ func splitOuterPunct(tok string) (pre, core, suf string) {
 
 // ConvertToNaturalManglish converts Malayalam script in a transcript into natural,
 // conversational WhatsApp-style Manglish while preserving English words verbatim,
+// splitting glued Malayalam sandhi compounds, restoring English loanwords,
 // joining English+Malayalam suffixes cleanly (e.g. "meeting-ൽ" -> "meetingil"),
-// and adapting to the user's personal typing accent from ManglishExample1..5.
+// and adapting to the user's personal 6-dimension Style DNA from ManglishExample1..5.
 func ConvertToNaturalManglish(text string, cfg Config) string {
+	out, _ := ConvertToNaturalManglishWithOrigins(text, cfg)
+	return out
+}
+
+// ConvertToNaturalManglishWithOrigins converts Malayalam script into natural Manglish
+// and also returns the lowercase set of Malayalam-origin tokens so post-LLM guardrails
+// can protect them from English hallucinations.
+func ConvertToNaturalManglishWithOrigins(text string, cfg Config) (string, map[string]bool) {
+	origins := make(map[string]bool)
 	if text == "" || !hasMalayalamScript(text) {
-		return text
+		return text, origins
 	}
 	style := InferManglishStyle(cfg)
 	lines := strings.Split(text, "\n")
 	for li, line := range lines {
 		tokens := strings.Fields(line)
-		for ti, tok := range tokens {
+		outToks := make([]string, 0, len(tokens)+4)
+		for _, tok := range tokens {
 			if !hasMalayalamScript(tok) {
+				outToks = append(outToks, tok)
 				continue
 			}
 			pre, core, suf := splitOuterPunct(tok)
 			if core == "" {
+				outToks = append(outToks, tok)
 				continue
 			}
 			// Handle English stem + hyphen/attached Malayalam suffix: "meeting-ൽ" -> "meetingil"
@@ -595,11 +628,14 @@ func ConvertToNaturalManglish(text string, cfg Config) string {
 				right := core[dashIdx+1:]
 				if !hasMalayalamScript(left) && hasMalayalamScript(right) {
 					normRight := malayalamChilluReplacer.Replace(norm.NFC.String(right))
+					var joined string
 					if sfx, ok := mlAttachedSuffixMap[normRight]; ok {
-						tokens[ti] = pre + left + sfx + suf
-						continue
+						joined = left + sfx
+					} else {
+						joined = left + transliterateMalayalamWord(right, style)
 					}
-					tokens[ti] = pre + left + transliterateMalayalamWord(right, style) + suf
+					origins[strings.ToLower(joined)] = true
+					outToks = append(outToks, pre+joined+suf)
 					continue
 				}
 			}
@@ -615,17 +651,43 @@ func ConvertToNaturalManglish(text string, cfg Config) string {
 				left := core[:splitAt]
 				right := core[splitAt:]
 				normRight := malayalamChilluReplacer.Replace(norm.NFC.String(right))
+				var joined string
 				if sfx, ok := mlAttachedSuffixMap[normRight]; ok {
-					tokens[ti] = pre + left + sfx + suf
+					joined = left + sfx
 				} else {
-					tokens[ti] = pre + left + transliterateMalayalamWord(right, style) + suf
+					joined = left + transliterateMalayalamWord(right, style)
 				}
+				origins[strings.ToLower(joined)] = true
+				outToks = append(outToks, pre+joined+suf)
 				continue
 			}
 
-			tokens[ti] = pre + transliterateMalayalamWord(core, style) + suf
+			// Layer 1: Split glued Malayalam sandhi compounds before transliteration
+			parts := []string{core}
+			if style.SplitCompounds {
+				parts = splitMalayalamCompound(core)
+			}
+			for pi, part := range parts {
+				converted := transliterateMalayalamWord(part, style)
+				// Only mark true Malayalam-origin words (not restored English loanwords) as protected
+				normPart := malayalamChilluReplacer.Replace(norm.NFC.String(part))
+				if _, isEngLoan := englishLoanwordMLMap[normPart]; !isEngLoan {
+					for _, sub := range strings.Fields(converted) {
+						origins[strings.ToLower(sub)] = true
+					}
+				}
+				p := ""
+				s := ""
+				if pi == 0 {
+					p = pre
+				}
+				if pi == len(parts)-1 {
+					s = suf
+				}
+				outToks = append(outToks, p+converted+s)
+			}
 		}
-		lines[li] = capitalizeSentenceStarts(strings.Join(tokens, " "))
+		lines[li] = capitalizeSentenceStarts(strings.Join(outToks, " "))
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), origins
 }

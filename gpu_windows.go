@@ -13,12 +13,40 @@ import (
 )
 
 var (
-	dxgiDLL             = syscall.NewLazyDLL("dxgi.dll")
-	procCreateDXGIFact1 = dxgiDLL.NewProc("CreateDXGIFactory1")
-	procSetEnvVarW      = kernel32.NewProc("SetEnvironmentVariableW")
-	vulkanLineRegex     = regexp.MustCompile(`^\s*Vulkan\d+:\s*(.+)$`)
-	vulkanMemSuffixRe   = regexp.MustCompile(`\s*\(\d+\s*MiB,\s*\d+\s*MiB\s+free\)\s*$`)
+	dxgiDLL                  = syscall.NewLazyDLL("dxgi.dll")
+	procCreateDXGIFact1      = dxgiDLL.NewProc("CreateDXGIFactory1")
+	procSetEnvVarW           = kernel32.NewProc("SetEnvironmentVariableW")
+	procGlobalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
+	vulkanLineRegex          = regexp.MustCompile(`^\s*Vulkan\d+:\s*(.+)$`)
+	vulkanMemSuffixRe        = regexp.MustCompile(`\s*\(\d+\s*MiB,\s*\d+\s*MiB\s+free\)\s*$`)
 )
+
+type memoryStatusEx struct {
+	Length               uint32
+	MemoryLoad           uint32
+	TotalPhys            uint64
+	AvailPhys            uint64
+	TotalPageFile        uint64
+	AvailPageFile        uint64
+	TotalVirtual         uint64
+	AvailVirtual         uint64
+	AvailExtendedVirtual uint64
+}
+
+// getTotalSystemRAMGB returns total installed physical RAM in GiB via Win32 GlobalMemoryStatusEx.
+func getTotalSystemRAMGB() int {
+	var ms memoryStatusEx
+	ms.Length = uint32(unsafe.Sizeof(ms))
+	r, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&ms)))
+	if r == 0 || ms.TotalPhys == 0 {
+		return 8
+	}
+	gb := int((ms.TotalPhys + (1<<29)) >> 30) // round to nearest GiB
+	if gb < 1 {
+		gb = 1
+	}
+	return gb
+}
 
 // setEnvBoth updates both Go's process env cache and the Win32 environment block
 // so native C/C++ DLLs calling getenv() see the updated value before init.
@@ -95,13 +123,31 @@ func listVulkanDevicesFromLlamaServer() ([]string, bool) {
 	return devices, true
 }
 
+func isSoftwareGPU(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "microsoft") ||
+		strings.Contains(lower, "llvmpipe") ||
+		strings.Contains(lower, "basic render") ||
+		strings.Contains(lower, "swiftshader")
+}
+
 func isIntegratedOrSoftwareGPU(name string) bool {
 	lower := strings.ToLower(name)
-	return strings.Contains(lower, "intel") ||
-		strings.Contains(lower, "microsoft") ||
-		strings.Contains(lower, "llvmpipe") ||
+	return isSoftwareGPU(name) ||
+		strings.Contains(lower, "intel") ||
 		strings.Contains(lower, "radeon(tm) graphics") ||
 		strings.Contains(lower, "vega")
+}
+
+// findIntegratedGPU returns the first real hardware integrated GPU (Intel Iris/UHD/Arc or AMD Radeon iGPU),
+// excluding software renderers like Microsoft Basic Render Driver.
+func findIntegratedGPU(gpus []string) string {
+	for _, g := range gpus {
+		if isIntegratedOrSoftwareGPU(g) && !isSoftwareGPU(g) {
+			return g
+		}
+	}
+	return ""
 }
 
 // resolveVulkanGPUIndex returns the Vulkan device index matching selectedGPU.
