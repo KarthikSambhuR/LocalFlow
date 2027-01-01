@@ -2,6 +2,7 @@ import { MODE_FRAMES, paintFrame, resolvePreset } from 'thinking-orbs/engine';
 import { state } from './state.js';
 import { loadDashboard, showCustomConfirm } from './dashboard.js';
 import { escapeHtml, showToast } from './ui_utils.js';
+import { openSpokenLanguagesModal } from './spoken_languages_modal.js';
 import openaiLogo from './assets/images/openai-logo.png';
 import ai4bharatLogo from './assets/images/ai4bharat-logo.png';
 import sarvamLogo from './assets/images/sarvam-logo.jpg';
@@ -1411,15 +1412,34 @@ export async function setupModelsSettings() {
           </div>
         ` : '';
 
-        const tinyASRLang = cfg?.tinyasr_language || 'auto';
+        const tinyASRSpoken = (Array.isArray(cfg?.tinyasr_spoken_languages) && cfg.tinyasr_spoken_languages.length > 0)
+          ? cfg.tinyasr_spoken_languages
+          : ['en', 'ml'];
+        const tinyASRLabelMap = Object.fromEntries(TINYASR_LANGUAGES.map(l => [l.value, l.label]));
+        const tinyASRAvailableToAdd = TINYASR_LANGUAGES.filter(l => l.value !== 'auto' && !tinyASRSpoken.includes(l.value));
+        const hasENML = tinyASRSpoken.includes('en') && tinyASRSpoken.includes('ml');
+        const tinyASRHint = tinyASRSpoken.length === 1
+          ? `Locked to ${tinyASRLabelMap[tinyASRSpoken[0]] || tinyASRSpoken[0]} (zero misdetection)`
+          : (hasENML ? 'Auto-detects only these languages + Native Manglish code-mixing' : 'Auto-detects strictly within these languages (never downloads others)');
         const tinyASROptionsHtml = (fam.familyId === 'telegram-tinyasr' && mode === 'downloaded') ? `
-          <div class="gemma-options-row tinyasr-options-row" style="padding-top: 10px; border-top: 1px solid var(--border); display: flex; flex-direction: row; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: flex-start;">
-            <div class="model-variant-selector-row" style="margin: 0;">
-              <span class="model-variant-selector-label" style="min-width: auto;">Language</span>
-              <select class="tinyASRLangSelect" style="background: var(--bg-elevated, #1a1a1a); color: var(--text-primary, #fff); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; outline: none;">
-                ${TINYASR_LANGUAGES.map(l => `<option value="${escapeHtml(l.value)}" ${tinyASRLang === l.value ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+          <div class="gemma-options-row tinyasr-options-row" style="padding-top: 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; align-items: flex-start;">
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; width: 100%;">
+              <span class="model-variant-selector-label" style="min-width: auto;">Languages You Speak</span>
+              <div class="tinyASRSpokenChips" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+                ${tinyASRSpoken.map(code => `
+                  <span class="tinyasr-lang-chip" data-lang="${escapeHtml(code)}" style="display: inline-flex; align-items: center; gap: 5px; background: var(--bg-elevated, #1a1a1a); color: var(--text-primary, #fff); border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px; font-size: 12px;">
+                    <span>${escapeHtml(tinyASRLabelMap[code] || code)}</span>
+                    ${tinyASRSpoken.length > 1 ? `<button type="button" class="tinyasr-chip-remove" data-lang="${escapeHtml(code)}" title="Remove" style="background: none; border: none; color: var(--text-secondary, #aaa); cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1;">&times;</button>` : ''}
+                  </span>
+                `).join('')}
+              </div>
+              <select class="tinyASRAddLangSelect" style="background: var(--bg-elevated, #1a1a1a); color: var(--text-primary, #fff); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; font-size: 12px; cursor: pointer; outline: none;">
+                <option value="">+ Add language…</option>
+                ${tinyASRAvailableToAdd.map(l => `<option value="${escapeHtml(l.value)}">${escapeHtml(l.label)}</option>`).join('')}
               </select>
+              <button type="button" class="tinyASRManageLangBtn" style="background: var(--accent-soft); color: var(--text-primary); border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer;">Choose…</button>
             </div>
+            <div style="font-size: 11.5px; color: var(--text-secondary, #999);">${escapeHtml(tinyASRHint)}</div>
           </div>
         ` : '';
 
@@ -1659,16 +1679,51 @@ export async function setupModelsSettings() {
           };
         }
 
-        const tinyASRLangSelect = card.querySelector('.tinyASRLangSelect');
-        if (tinyASRLangSelect) {
-          tinyASRLangSelect.onchange = async (e) => {
-            e.stopPropagation();
-            if (window.go?.main?.SettingsApp?.SetTinyASRLanguage) {
-              await window.go.main.SettingsApp.SetTinyASRLanguage(tinyASRLangSelect.value);
-              showToast(`Telegram TinyASR language set to ${tinyASRLangSelect.options[tinyASRLangSelect.selectedIndex]?.text || tinyASRLangSelect.value}`, 'success', 2000);
+        const saveTinyASRSpoken = async (nextLangs, toastMsg) => {
+          if (window.go?.main?.SettingsApp?.SetTinyASRSpokenLanguages) {
+            const updated = await window.go.main.SettingsApp.SetTinyASRSpokenLanguages(nextLangs);
+            if (cfg) {
+              cfg.tinyasr_spoken_languages = updated || nextLangs;
+              cfg.tinyasr_language = 'auto';
             }
+            showToast(toastMsg, 'success', 2000);
+            renderModels();
+          }
+        };
+
+        const tinyASRAddSelect = card.querySelector('.tinyASRAddLangSelect');
+        if (tinyASRAddSelect) {
+          tinyASRAddSelect.onchange = async (e) => {
+            e.stopPropagation();
+            const val = tinyASRAddSelect.value;
+            if (!val) return;
+            const next = Array.from(new Set([...tinyASRSpoken, val]));
+            const label = tinyASRAddSelect.options[tinyASRAddSelect.selectedIndex]?.text || val;
+            await saveTinyASRSpoken(next, `Added ${label} to TinyASR spoken languages`);
           };
         }
+
+        const tinyASRManageBtn = card.querySelector('.tinyASRManageLangBtn');
+        if (tinyASRManageBtn) {
+          tinyASRManageBtn.onclick = (e) => {
+            e.stopPropagation();
+            openSpokenLanguagesModal({
+              initialSelected: tinyASRSpoken,
+              allowCancel: true,
+              onSaved: () => renderModels()
+            });
+          };
+        }
+
+        card.querySelectorAll('.tinyasr-chip-remove').forEach(btn => {
+          btn.onclick = async (e) => {
+            e.stopPropagation();
+            const code = btn.getAttribute('data-lang');
+            const next = tinyASRSpoken.filter(c => c !== code);
+            if (next.length === 0) return;
+            await saveTinyASRSpoken(next, `Removed ${tinyASRLabelMap[code] || code} from TinyASR spoken languages`);
+          };
+        });
 
         return card;
       };

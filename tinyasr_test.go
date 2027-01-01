@@ -157,3 +157,106 @@ func TestTinyASREndToEnd(t *testing.T) {
 		t.Errorf("unexpected transcript: %q", text)
 	}
 }
+
+func TestTinyASRCodeMixInitAndLoanwordPolicy(t *testing.T) {
+	if err := initTinyASRDLL(); err != nil {
+		t.Fatalf("initTinyASRDLL failed: %v", err)
+	}
+	if !initTinyASRCodeMix() {
+		t.Fatalf("expected initTinyASRCodeMix() to succeed with embedded M1 head and M2 lexicon")
+	}
+	setTinyASRCodeMixEnabled(true)
+	if r := getTinyASRCodeMixLastRoute(); r != -1 {
+		t.Errorf("expected initial last_route -1 after enabling, got %d", r)
+	}
+	setTinyASRCodeMixEnabled(false)
+
+	// Verify Method 5 loanword policy preserves punctuation and timestamps
+	words := []TimedWord{
+		{Text: "ഒരു", Start: 0.0, End: 0.3},
+		{Text: "വീഡിയോ", Start: 0.3, End: 0.8},
+		{Text: "ചെയ്തു.", Start: 0.8, End: 1.2},
+	}
+	gotText, gotWords := applyTinyASRLoanwordPolicy("ഒരു വീഡിയോ ചെയ്തു.", words)
+	if gotText != "ഒരു video ചെയ്തു." {
+		t.Errorf("loanword policy text = %q, want %q", gotText, "ഒരു video ചെയ്തു.")
+	}
+	if len(gotWords) != 3 || gotWords[1].Text != "video" {
+		t.Errorf("loanword policy words = %+v", gotWords)
+	}
+}
+
+func TestTinyASRCodeMixLiveE2E(t *testing.T) {
+	mixWav := os.Getenv("TINYASR_CODEMIX_WAV")
+	dataDir := os.Getenv("TINYASR_CODEMIX_DATA")
+	if mixWav == "" || dataDir == "" {
+		t.Skip("set TINYASR_CODEMIX_WAV and TINYASR_CODEMIX_DATA to run live M1+M2 code-mix E2E")
+	}
+	samples, err := readPCM16WAVToFloat32(mixWav)
+	if err != nil {
+		t.Fatalf("read wav: %v", err)
+	}
+	cfg := Config{
+		DataFolder:      dataDir,
+		ActiveModel:     "tinyasr",
+		TinyASRLanguage: "ml",
+		ManglishEnabled: true,
+	}
+	text, lang, words, err := TranscribeTinyASRWithTimestamps(samples, cfg, nil)
+	if err != nil {
+		t.Fatalf("TranscribeTinyASRWithTimestamps failed: %v", err)
+	}
+	defer FreeTinyASRSessions()
+	cp := BuildConfidenceProfile(words)
+	t.Logf("lang=%q words=%d meanConf=%.3f minConf=%.3f text=%q", lang, len(words), cp.MeanConf, cp.MinConf, text)
+	if text == "" {
+		t.Fatal("empty transcript")
+	}
+	if !cp.HasConfidence || cp.MeanConf <= 0 || cp.MeanConf > 1.0 {
+		t.Errorf("expected calibrated word confidence in (0, 1], got has=%v mean=%.3f", cp.HasConfidence, cp.MeanConf)
+	}
+}
+
+func TestEffectiveTinyASRSpokenLanguages(t *testing.T) {
+	// Empty defaults to ["en", "ml"]
+	got := effectiveTinyASRSpokenLanguages(Config{})
+	if len(got) != 2 || got[0] != "en" || got[1] != "ml" {
+		t.Fatalf("default spoken languages = %v, want [en ml]", got)
+	}
+	// Normalizes, deduplicates, and ignores "auto"
+	got = effectiveTinyASRSpokenLanguages(Config{
+		TinyASRSpokenLanguages: []string{"auto", "en", "ML", "en", "zh-CN"},
+	})
+	if len(got) != 3 || got[0] != "en" || got[1] != "ml" || got[2] != "zh-Hans" {
+		t.Fatalf("normalized spoken languages = %v, want [en ml zh-Hans]", got)
+	}
+
+	// Verify multi-pack detection & TinyASRFilesForLanguages includes all selected packs
+	if hasMultipleNonEnglishPacks([]string{"en", "ml"}) {
+		t.Errorf("en+ml should be single non-English pack")
+	}
+	if !hasMultipleNonEnglishPacks([]string{"en", "ml", "hi"}) {
+		t.Errorf("en+ml+hi should trigger multi-pack clause routing")
+	}
+	files := TinyASRFilesForLanguages([]string{"en", "ml", "hi", "es"})
+	// 3 runtime files + 4 distinct packs (en-ru-uk, ta-te-kn-ml, hi-mr-ur, en-es-it-pt) = 7
+	if len(files) != 7 {
+		t.Fatalf("expected 7 files for [en ml hi es], got %d: %+v", len(files), files)
+	}
+}
+
+func TestSplitSpeechClauses(t *testing.T) {
+	// 2.0s speech + 0.5s silence + 2.0s speech = 4.5s -> should split into 2 clauses
+	sr := 16000
+	buf := make([]float32, sr*9/2)
+	for i := 0; i < sr*2; i++ {
+		buf[i] = float32(0.2 * math.Sin(2*math.Pi*300*float64(i)/float64(sr)))
+	}
+	for i := sr * 5 / 2; i < len(buf); i++ {
+		buf[i] = float32(0.2 * math.Sin(2*math.Pi*300*float64(i)/float64(sr)))
+	}
+	clauses := splitSpeechClauses(buf, sr)
+	if len(clauses) != 2 {
+		t.Fatalf("expected 2 speech clauses, got %d: %+v", len(clauses), clauses)
+	}
+}

@@ -23,6 +23,7 @@ type tinyASRWord struct {
 	Start float64 `json:"start"`
 	End   float64 `json:"end"`
 	Join  bool    `json:"join"`
+	Conf  float32 `json:"conf"`
 }
 
 // TinyASRCoreFile describes one of the base files downloaded during initial TinyASR installation.
@@ -79,15 +80,36 @@ var tinyASRAllPackStems = []struct {
 // TinyASRCoreFiles returns the default TinyASR core bundle (~76 MB total):
 // Silero VAD, TinyLID (78-lang spoken LID), TinyPar (paragraphing),
 // plus the English (en-ru-uk) and Malayalam (ta-te-kn-ml) language packs.
-// All other languages are downloaded automatically on demand when detected or selected.
 func TinyASRCoreFiles() []TinyASRCoreFile {
-	return []TinyASRCoreFile{
+	return TinyASRFilesForLanguages([]string{"en", "ml"})
+}
+
+// TinyASRFilesForLanguages returns the TinyASR runtime files (VAD, LID, TinyPar) plus
+// every unique .tzf language pack required for the given spoken languages.
+func TinyASRFilesForLanguages(langs []string) []TinyASRCoreFile {
+	files := []TinyASRCoreFile{
 		{Filename: "silero_vad.onnx", URL: tinyASRHFBaseURL + "silero_vad.onnx.gz?download=true", ApproxMB: 2},
 		{Filename: "tinylid.bin", URL: tinyASRHFBaseURL + "tinylid.bin.gz?download=true", ApproxMB: 4},
 		{Filename: "tinypar.tpar", URL: tinyASRHFBaseURL + "tinypar.tpar.gz?download=true", ApproxMB: 1},
-		{Filename: "en-ru-uk.tzf", URL: tinyASRHFBaseURL + "en-ru-uk.tzf.gz?download=true", ApproxMB: 32},
-		{Filename: "ta-te-kn-ml.tzf", URL: tinyASRHFBaseURL + "ta-te-kn-ml.tzf.gz?download=true", ApproxMB: 37},
 	}
+	seenPack := make(map[string]bool)
+	for _, code := range langs {
+		norm := normalizeTinyASRLang(code)
+		if norm == "" || norm == "auto" {
+			continue
+		}
+		stem, ok := tinyASRLangToPack[norm]
+		if !ok || seenPack[stem] {
+			continue
+		}
+		seenPack[stem] = true
+		files = append(files, TinyASRCoreFile{
+			Filename: stem + ".tzf",
+			URL:      tinyASRHFBaseURL + stem + ".tzf.gz?download=true",
+			ApproxMB: tinyASRPackApproxBytes(stem) / (1024 * 1024),
+		})
+	}
+	return files
 }
 
 func tinyASRPackApproxBytes(packStem string) int64 {
@@ -571,15 +593,19 @@ func cErrString(buf []byte) string {
 	return string(buf)
 }
 
-// ── Runtime State & Pack Management ─────────────────────────────────────────
+// ── Runtime State & Pack Management (3-Pack LRU Cache for Instant Multi-Pack Switching) ──
+
+const tinyASRMaxCachedPacks = 3
 
 var (
-	tinyASRMu          sync.Mutex
-	tinyASRLIDPtr      uintptr
-	tinyASRLIDDir      string
-	tinyASRModelPtr    uintptr
-	tinyASRLoadedPack  string // full path to loaded .tzf
-	tinyASRDownloadMu  sync.Mutex
+	tinyASRMu         sync.Mutex
+	tinyASRLIDPtr     uintptr
+	tinyASRLIDDir     string
+	tinyASRModelPtr   uintptr
+	tinyASRLoadedPack string // full path to active .tzf
+	tinyASRPackCache  = make(map[string]uintptr)
+	tinyASRPackOrder  []string // LRU order (oldest first, newest last)
+	tinyASRDownloadMu sync.Mutex
 )
 
 // FreeTinyASRSessions releases all loaded TinyASR and TinyLID native resources.
@@ -587,11 +613,18 @@ func FreeTinyASRSessions() {
 	tinyASRMu.Lock()
 	defer tinyASRMu.Unlock()
 
-	if tinyASRModelPtr != 0 && procTinyASRFree != nil {
-		procTinyASRFree.Call(tinyASRModelPtr)
-		tinyASRModelPtr = 0
-		tinyASRLoadedPack = ""
+	if procTinyASRFree != nil {
+		for _, ptr := range tinyASRPackCache {
+			if ptr != 0 {
+				procTinyASRFree.Call(ptr)
+			}
+		}
 	}
+	tinyASRPackCache = make(map[string]uintptr)
+	tinyASRPackOrder = nil
+	tinyASRModelPtr = 0
+	tinyASRLoadedPack = ""
+
 	if tinyASRLIDPtr != 0 && procTinyLIDFree != nil {
 		procTinyLIDFree.Call(tinyASRLIDPtr)
 		tinyASRLIDPtr = 0
@@ -646,12 +679,25 @@ func ensureTinyLIDLoadedLocked(modelDir string) error {
 	return nil
 }
 
+func touchTinyASRPackLRU(tzfPath string) {
+	for i, p := range tinyASRPackOrder {
+		if p == tzfPath {
+			tinyASRPackOrder = append(tinyASRPackOrder[:i], tinyASRPackOrder[i+1:]...)
+			break
+		}
+	}
+	tinyASRPackOrder = append(tinyASRPackOrder, tzfPath)
+}
+
 func ensureTinyASRPackLoadedLocked(modelDir string, packStem string) error {
 	if err := initTinyASRDLL(); err != nil {
 		return err
 	}
 	tzfPath := filepath.Join(modelDir, packStem+".tzf")
-	if tinyASRModelPtr != 0 && tinyASRLoadedPack == tzfPath {
+	if ptr, ok := tinyASRPackCache[tzfPath]; ok && ptr != 0 {
+		tinyASRModelPtr = ptr
+		tinyASRLoadedPack = tzfPath
+		touchTinyASRPackLRU(tzfPath)
 		return nil
 	}
 
@@ -663,10 +709,14 @@ func ensureTinyASRPackLoadedLocked(modelDir string, packStem string) error {
 		return fmt.Errorf("silero_vad.onnx not found in %s", modelDir)
 	}
 
-	if tinyASRModelPtr != 0 {
-		procTinyASRFree.Call(tinyASRModelPtr)
-		tinyASRModelPtr = 0
-		tinyASRLoadedPack = ""
+	// Evict least-recently-used pack if cache is at capacity
+	for len(tinyASRPackOrder) >= tinyASRMaxCachedPacks {
+		evict := tinyASRPackOrder[0]
+		tinyASRPackOrder = tinyASRPackOrder[1:]
+		if ptr := tinyASRPackCache[evict]; ptr != 0 && procTinyASRFree != nil {
+			procTinyASRFree.Call(ptr)
+		}
+		delete(tinyASRPackCache, evict)
 	}
 
 	cASR := cStringBytes(tzfPath)
@@ -701,9 +751,11 @@ func ensureTinyASRPackLoadedLocked(modelDir string, packStem string) error {
 		)
 	}
 
+	tinyASRPackCache[tzfPath] = ptr
+	touchTinyASRPackLRU(tzfPath)
 	tinyASRModelPtr = ptr
 	tinyASRLoadedPack = tzfPath
-	fmt.Printf("[TinyASR] Loaded pack %s.tzf (%d threads)\n", packStem, threads)
+	fmt.Printf("[TinyASR] Loaded pack %s.tzf (%d threads, cached=%d/%d)\n", packStem, threads, len(tinyASRPackCache), tinyASRMaxCachedPacks)
 	return nil
 }
 
@@ -956,6 +1008,137 @@ func TranscribeTinyASR(samples []float32, cfg Config, hotwords []string) (string
 	return text, lang, err
 }
 
+// effectiveTinyASRSpokenLanguages returns the normalized, deduplicated list of languages
+// the user speaks for TinyASR auto-detection (defaulting to ["en", "ml"] if unset).
+// TinyLID is strictly restricted to this list so LocalFlow never misdetects or downloads
+// packs for languages the user does not speak.
+func effectiveTinyASRSpokenLanguages(cfg Config) []string {
+	raw := cfg.TinyASRSpokenLanguages
+	if len(raw) == 0 {
+		return []string{"en", "ml"}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, code := range raw {
+		norm := normalizeTinyASRLang(code)
+		if norm == "" || norm == "auto" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return []string{"en", "ml"}
+	}
+	return out
+}
+
+// hasMultipleNonEnglishPacks returns true when the user's spoken languages span >= 2 distinct
+// non-English .tzf packs (e.g. Malayalam ta-te-kn-ml + Hindi hi-mr-ur), meaning no single pack
+// contains both scripts and clause-level pause routing is needed for mid-utterance switches.
+func hasMultipleNonEnglishPacks(spoken []string) bool {
+	nonENPacks := make(map[string]struct{})
+	for _, code := range spoken {
+		if code == "en" {
+			continue
+		}
+		if stem, ok := tinyASRLangToPack[code]; ok {
+			nonENPacks[stem] = struct{}{}
+		}
+	}
+	return len(nonENPacks) >= 2
+}
+
+type speechClause struct {
+	startSample int
+	endSample   int
+}
+
+// splitSpeechClauses segments an utterance at natural pauses (>= 240 ms low energy)
+// while keeping each clause >= 1.4 s with 120 ms edge padding so multi-pack LID
+// (e.g. English + Malayalam + Hindi in one recording) can route each clause to its own pack.
+func splitSpeechClauses(samples []float32, sampleRate int) []speechClause {
+	frameLen := sampleRate / 50 // 20 ms
+	nFrames := len(samples) / frameLen
+	if nFrames < 150 { // < 3.0 s: keep single pass
+		return []speechClause{{0, len(samples)}}
+	}
+	rms := make([]float32, nFrames)
+	var maxRMS float32
+	for f := 0; f < nFrames; f++ {
+		base := f * frameLen
+		var sq float64
+		for i := 0; i < frameLen; i++ {
+			v := samples[base+i]
+			sq += float64(v) * float64(v)
+		}
+		r := float32(math.Sqrt(sq / float64(frameLen)))
+		rms[f] = r
+		if r > maxRMS {
+			maxRMS = r
+		}
+	}
+	if maxRMS < 0.005 {
+		return []speechClause{{0, len(samples)}}
+	}
+	silThresh := maxRMS * 0.08
+	if silThresh < 0.003 {
+		silThresh = 0.003
+	}
+	if silThresh > 0.015 {
+		silThresh = 0.015
+	}
+
+	const minPauseFrames = 12  // 240 ms silence pause
+	const minClauseFrames = 70 // 1.4 s minimum clause
+	const padFrames = 6        // 120 ms context padding
+
+	var cuts []int
+	lastCut := 0
+	silRun := 0
+	for f := 0; f < nFrames; f++ {
+		if rms[f] <= silThresh {
+			silRun++
+		} else {
+			if silRun >= minPauseFrames {
+				mid := f - silRun/2
+				if mid-lastCut >= minClauseFrames && nFrames-mid >= minClauseFrames {
+					cuts = append(cuts, mid)
+					lastCut = mid
+				}
+			}
+			silRun = 0
+		}
+	}
+	if len(cuts) == 0 {
+		return []speechClause{{0, len(samples)}}
+	}
+
+	clauses := make([]speechClause, 0, len(cuts)+1)
+	prev := 0
+	for _, c := range cuts {
+		s0 := (prev - padFrames) * frameLen
+		if s0 < 0 {
+			s0 = 0
+		}
+		s1 := (c + padFrames) * frameLen
+		if s1 > len(samples) {
+			s1 = len(samples)
+		}
+		clauses = append(clauses, speechClause{s0, s1})
+		prev = c
+	}
+	s0 := (prev - padFrames) * frameLen
+	if s0 < 0 {
+		s0 = 0
+	}
+	clauses = append(clauses, speechClause{s0, len(samples)})
+	return clauses
+}
+
 // TranscribeTinyASRWithTimestamps transcribes 16kHz mono float32 PCM samples using Telegram TinyASR,
 // returning the transcribed text, detected language code, and per-word timestamps for L3 prosodic fusion.
 func TranscribeTinyASRWithTimestamps(samples []float32, cfg Config, hotwords []string) (string, string, []TimedWord, error) {
@@ -963,54 +1146,108 @@ func TranscribeTinyASRWithTimestamps(samples []float32, cfg Config, hotwords []s
 		return "", "", nil, nil
 	}
 
-	modelDir := ResolveTinyASRModelDir(cfg)
 	langPref := normalizeTinyASRLang(cfg.TinyASRLanguage)
+	if langPref == "auto" {
+		spoken := effectiveTinyASRSpokenLanguages(cfg)
+		if hasMultipleNonEnglishPacks(spoken) && len(samples) >= 3*16000 {
+			// Whole-clip LID gate (benchmarked): if the entire recording is clearly one language
+			// (prob >= 0.85), skip clause splitting completely (0.00 pp loss on pure EN & HI).
+			modelDir := ResolveTinyASRModelDir(cfg)
+			candidates := strings.Join(spoken, ",")
+			tinyASRMu.Lock()
+			_ = ensureTinyLIDLoadedLocked(modelDir)
+			_, wholeProb, wholeOK := detectLanguageWithTinyLIDLocked(samples, candidates)
+			tinyASRMu.Unlock()
 
-	// Step 1: Determine target language (Auto-Detect via TinyLID or user-specified)
-	chosenLang := langPref
-	if chosenLang == "auto" {
-		tinyASRMu.Lock()
-		err := ensureTinyLIDLoadedLocked(modelDir)
-		var detected string
-		var prob float32
-		var ok bool
-		if err == nil {
-			detected, prob, ok = detectLanguageWithTinyLIDLocked(samples, tinyASRAllLIDCandidates)
-		}
-		tinyASRMu.Unlock()
-
-		if err != nil {
-			return "", "", nil, err
-		}
-
-		if ok && detected != "" && detected != "auto" {
-			packStem := tinyASRLangToPack[detected]
-			packPath := filepath.Join(modelDir, packStem+".tzf")
-			if fileExists(packPath) {
-				chosenLang = detected
-				fmt.Printf("[TinyASR] Auto-detected language: %s (p=%.2f, pack=%s cached)\n", chosenLang, prob, packStem)
-			} else if prob >= 0.45 {
-				// Confident detection of a language whose pack isn't cached yet: download on-demand
-				if _, dlErr := EnsureTinyASRPackDownloaded(modelDir, detected); dlErr == nil {
-					chosenLang = detected
-					fmt.Printf("[TinyASR] Auto-detected language: %s (p=%.2f, downloaded pack=%s)\n", chosenLang, prob, packStem)
-				} else {
-					fmt.Printf("[TinyASR] On-demand download failed for %s (%v); falling back to cached packs\n", detected, dlErr)
+			if !(wholeOK && wholeProb >= 0.85) {
+				clauses := splitSpeechClauses(samples, 16000)
+				if len(clauses) >= 2 {
+					var combinedText string
+					var allWords []TimedWord
+					lastLang := spoken[0]
+					for _, cl := range clauses {
+						seg := samples[cl.startSample:cl.endSample]
+						txt, lang, words, err := transcribeTinyASRSinglePass(seg, cfg, hotwords)
+						if err != nil {
+							return "", "", nil, err
+						}
+						if txt == "" {
+							continue
+						}
+						lastLang = lang
+						offsetSec := float64(cl.startSample) / 16000.0
+						for i := range words {
+							words[i].Start += offsetSec
+							words[i].End += offsetSec
+						}
+						combinedText = stitchTranscriptOverlap(combinedText, txt)
+						allWords = append(allWords, words...)
+					}
+					return combinedText, lastLang, allWords, nil
 				}
 			}
 		}
+	}
 
-		// Fallback: restrict detection to locally cached packs if not resolved above
-		if chosenLang == "auto" {
-			localCands := localDownloadedCandidates(modelDir)
+	return transcribeTinyASRSinglePass(samples, cfg, hotwords)
+}
+
+func transcribeTinyASRSinglePass(samples []float32, cfg Config, hotwords []string) (string, string, []TimedWord, error) {
+	if len(samples) == 0 {
+		return "", "", nil, nil
+	}
+
+	modelDir := ResolveTinyASRModelDir(cfg)
+	langPref := normalizeTinyASRLang(cfg.TinyASRLanguage)
+
+	// Step 1: Determine target language strictly within the user's configured spoken languages
+	chosenLang := langPref
+	if chosenLang == "auto" {
+		spoken := effectiveTinyASRSpokenLanguages(cfg)
+		if len(spoken) == 1 {
+			// Single spoken language: skip TinyLID completely for zero misdetection & faster startup
+			chosenLang = spoken[0]
+		} else {
+			hasEN, hasML := false, false
+			for _, s := range spoken {
+				if s == "en" {
+					hasEN = true
+				} else if s == "ml" {
+					hasML = true
+				}
+			}
+
+			candidates := strings.Join(spoken, ",")
 			tinyASRMu.Lock()
-			detLocal, pLocal, okLocal := detectLanguageWithTinyLIDLocked(samples, localCands)
+			err := ensureTinyLIDLoadedLocked(modelDir)
+			var detected string
+			var prob float32
+			var ok bool
+			if err == nil {
+				detected, prob, ok = detectLanguageWithTinyLIDLocked(samples, candidates)
+			}
 			tinyASRMu.Unlock()
-			if okLocal && detLocal != "" && detLocal != "auto" {
-				chosenLang = detLocal
-				fmt.Printf("[TinyASR] Auto-detected language (cached packs): %s (p=%.2f)\n", chosenLang, pLocal)
+
+			if err != nil {
+				return "", "", nil, err
+			}
+
+			if ok && detected != "" && detected != "auto" {
+				// Manglish-aware routing: when the user speaks both English and Malayalam,
+				// only route directly to the English pack on very high confidence (>= 0.90).
+				// Otherwise run the Malayalam pack with our M1 Hard-Zero Dual-Gate + M2 Trie,
+				// which handles Manglish natively AND routes any remaining pure English to en-ru-uk.tzf.
+				if hasEN && hasML && detected == "en" && prob < 0.90 {
+					chosenLang = "ml"
+					fmt.Printf("[TinyASR] LID=%s (p=%.2f < 0.90) among [%s]; routing to ml with M1+M2 code-mix gate\n", detected, prob, candidates)
+				} else {
+					chosenLang = detected
+					fmt.Printf("[TinyASR] Detected language: %s (p=%.2f) among spoken [%s]\n", chosenLang, prob, candidates)
+				}
+			} else if hasML {
+				chosenLang = "ml"
 			} else {
-				chosenLang = "en"
+				chosenLang = spoken[0]
 			}
 		}
 	}
@@ -1021,112 +1258,165 @@ func TranscribeTinyASRWithTimestamps(samples []float32, cfg Config, hotwords []s
 		return "", "", nil, err
 	}
 
-	// Step 3: Load pack and run full-context file transcription (beam=4)
+	// Step 3: Load pack and run full-context file transcription (beam=4, with confidence-triggered beam=8 rescue)
 	tinyASRMu.Lock()
 	defer tinyASRMu.Unlock()
 
-	if err := ensureTinyASRPackLoadedLocked(modelDir, packStem); err != nil {
-		return "", "", nil, err
-	}
-
-	cLang := cStringBytes(chosenLang)
-	errBuf := make([]byte, 512)
-	filePtr, _, _ := procTinyASRFileNew.Call(
-		tinyASRModelPtr,
-		uintptr(unsafe.Pointer(&cLang[0])),
-		uintptr(uint32(0)), // beam=0 uses default beam=4
-		uintptr(unsafe.Pointer(&errBuf[0])),
-		uintptr(len(errBuf)),
-	)
-	if filePtr == 0 {
-		return "", chosenLang, nil, fmt.Errorf("tinyasr_file_new(%s) failed: %s", chosenLang, cErrString(errBuf))
-	}
-	defer procTinyASRFileFree.Call(filePtr)
-
-	// Optional context biasing from hotwords
-	if len(hotwords) > 0 {
-		seen := make(map[string]struct{}, len(hotwords))
-		var cleaned []string
-		for _, kw := range hotwords {
-			kw = strings.TrimSpace(kw)
-			if len(kw) < 2 || len(kw) > 48 {
-				continue
-			}
-			low := strings.ToLower(kw)
-			if _, dup := seen[low]; dup {
-				continue
-			}
-			seen[low] = struct{}{}
-			cleaned = append(cleaned, kw)
-			if len(cleaned) >= 64 {
-				break
-			}
+	runFileDecode := func(pack string, lang string, beam uint32, enableCodeMix bool) (string, []TimedWord, int, error) {
+		if err := ensureTinyASRPackLoadedLocked(modelDir, pack); err != nil {
+			return "", nil, -1, err
 		}
-		if len(cleaned) > 0 {
-			cDesc := cStringBytes(strings.Join(cleaned, ", "))
-			// score <= 0 uses default (1.5); on Windows x64 arg 5 is passed on stack
-			procTinyASRFileSetContext.Call(
-				filePtr,
-				0,
-				uintptr(unsafe.Pointer(&cDesc[0])),
-				0,
-				uintptr(math.Float32bits(0.0)),
-			)
-		}
-	}
 
-	var outBuilder strings.Builder
-	var timedWords []TimedWord
-	drainNext := func() {
-		for {
-			jsonPtr, _, _ := procTinyASRFileNext.Call(filePtr)
-			if jsonPtr == 0 {
-				break
+		cmActive := enableCodeMix && lang == "ml" && initTinyASRCodeMix()
+		if cmActive {
+			if len(hotwords) > 0 {
+				addTinyASRCodeMixWords(hotwords)
 			}
-			raw := goStringFromPtr(jsonPtr)
-			if raw == "" {
-				continue
-			}
-			var words []tinyASRWord
-			if err := json.Unmarshal([]byte(raw), &words); err != nil {
-				continue
-			}
-			for _, w := range words {
-				if w.Text == "" {
+			setTinyASRCodeMixEnabled(true)
+			defer setTinyASRCodeMixEnabled(false)
+		}
+
+		cLang := cStringBytes(lang)
+		errBuf := make([]byte, 512)
+		filePtr, _, _ := procTinyASRFileNew.Call(
+			tinyASRModelPtr,
+			uintptr(unsafe.Pointer(&cLang[0])),
+			uintptr(beam), // 0 uses default beam=4; 8 used for low-confidence rescue
+			uintptr(unsafe.Pointer(&errBuf[0])),
+			uintptr(len(errBuf)),
+		)
+		if filePtr == 0 {
+			return "", nil, -1, fmt.Errorf("tinyasr_file_new(%s) failed: %s", lang, cErrString(errBuf))
+		}
+		defer procTinyASRFileFree.Call(filePtr)
+
+		// Optional context biasing from hotwords
+		if len(hotwords) > 0 {
+			seen := make(map[string]struct{}, len(hotwords))
+			var cleaned []string
+			for _, kw := range hotwords {
+				kw = strings.TrimSpace(kw)
+				if len(kw) < 2 || len(kw) > 48 {
 					continue
 				}
-				if outBuilder.Len() > 0 && !w.Join && !strings.HasSuffix(outBuilder.String(), "\n") {
-					outBuilder.WriteByte(' ')
+				low := strings.ToLower(kw)
+				if _, dup := seen[low]; dup {
+					continue
 				}
-				outBuilder.WriteString(w.Text)
-				timedWords = append(timedWords, TimedWord{
-					Text:  w.Text,
-					Start: w.Start,
-					End:   w.End,
-					Join:  w.Join,
-				})
+				seen[low] = struct{}{}
+				cleaned = append(cleaned, kw)
+				if len(cleaned) >= 64 {
+					break
+				}
+			}
+			if len(cleaned) > 0 {
+				cDesc := cStringBytes(strings.Join(cleaned, ", "))
+				// score <= 0 uses default (1.5); on Windows x64 arg 5 is passed on stack
+				procTinyASRFileSetContext.Call(
+					filePtr,
+					0,
+					uintptr(unsafe.Pointer(&cDesc[0])),
+					0,
+					uintptr(math.Float32bits(0.0)),
+				)
+			}
+		}
+
+		var outBuilder strings.Builder
+		var timedWords []TimedWord
+		drainNext := func() {
+			for {
+				jsonPtr, _, _ := procTinyASRFileNext.Call(filePtr)
+				if jsonPtr == 0 {
+					break
+				}
+				raw := goStringFromPtr(jsonPtr)
+				if raw == "" {
+					continue
+				}
+				var words []tinyASRWord
+				if err := json.Unmarshal([]byte(raw), &words); err != nil {
+					continue
+				}
+				for _, w := range words {
+					if w.Text == "" {
+						continue
+					}
+					if outBuilder.Len() > 0 && !w.Join && !strings.HasSuffix(outBuilder.String(), "\n") {
+						outBuilder.WriteByte(' ')
+					}
+					outBuilder.WriteString(w.Text)
+					timedWords = append(timedWords, TimedWord{
+						Text:       w.Text,
+						Start:      w.Start,
+						End:        w.End,
+						Join:       w.Join,
+						Confidence: w.Conf,
+					})
+				}
+			}
+		}
+
+		// Push audio in 4-second chunks (64000 samples) and drain ready pieces
+		const chunkSize = 64000
+		for off := 0; off < len(samples); off += chunkSize {
+			end := off + chunkSize
+			if end > len(samples) {
+				end = len(samples)
+			}
+			procTinyASRFilePush.Call(
+				filePtr,
+				uintptr(unsafe.Pointer(&samples[off])),
+				uintptr(end-off),
+			)
+			drainNext()
+		}
+
+		procTinyASRFileFinish.Call(filePtr)
+		drainNext()
+
+		route := -1
+		if cmActive {
+			route = getTinyASRCodeMixLastRoute()
+		}
+		text := stripStrayTrailingQuotes(strings.TrimSpace(cleanExcessiveDots(cleanSoundTags(outBuilder.String()))))
+		return text, timedWords, route, nil
+	}
+
+	text, timedWords, route, err := runFileDecode(packStem, chosenLang, 0, chosenLang == "ml")
+	if err != nil {
+		return "", chosenLang, nil, err
+	}
+
+	// M1 Hard-Zero Dual-Gate: if pure English was spoken while Malayalam pack ran,
+	// seamlessly re-decode with the dedicated English pack (en-ru-uk.tzf) for 6.26% WER.
+	if chosenLang == "ml" && route == 2 && fileExists(filepath.Join(modelDir, "en-ru-uk.tzf")) {
+		fmt.Println("[TinyASR] CodeMix M1 detected pure English; routing to en-ru-uk.tzf")
+		if enText, enWords, _, enErr := runFileDecode("en-ru-uk", "en", 0, false); enErr == nil && enText != "" {
+			text, timedWords, chosenLang, packStem, route = enText, enWords, "en", "en-ru-uk", -1
+		}
+	}
+
+	// Upgrade #7: Confidence-Triggered Second-Pass Rescue (0 ms cost on clear speech).
+	// If mean acoustic confidence is low or >=40% of words are uncertain, retry once at beam=8
+	// and keep the higher-confidence transcript.
+	audioDurSec := float64(len(samples)) / 16000.0
+	cp := BuildConfidenceProfile(timedWords)
+	if cp.NeedsSecondPassRescue(audioDurSec) {
+		fmt.Printf("[TinyASR] Low confidence (mean=%.2f, low=%d/%d); running beam=8 rescue pass\n", cp.MeanConf, cp.LowConfCount, cp.WordCount)
+		if rText, rWords, rRoute, rErr := runFileDecode(packStem, chosenLang, 8, chosenLang == "ml"); rErr == nil && rText != "" {
+			rcp := BuildConfidenceProfile(rWords)
+			if rcp.MeanConf > cp.MeanConf+0.01 {
+				fmt.Printf("[TinyASR] Rescue pass accepted (mean conf %.2f -> %.2f)\n", cp.MeanConf, rcp.MeanConf)
+				text, timedWords, route = rText, rWords, rRoute
 			}
 		}
 	}
 
-	// Push audio in 4-second chunks (64000 samples) and drain ready pieces
-	const chunkSize = 64000
-	for off := 0; off < len(samples); off += chunkSize {
-		end := off + chunkSize
-		if end > len(samples) {
-			end = len(samples)
-		}
-		procTinyASRFilePush.Call(
-			filePtr,
-			uintptr(unsafe.Pointer(&samples[off])),
-			uintptr(end-off),
-		)
-		drainNext()
+	// M5 Loanword script policy: only when M1 confirmed code-mixed speech and Manglish mode is enabled.
+	if chosenLang == "ml" && route == 1 && cfg.ManglishEnabled {
+		text, timedWords = applyTinyASRLoanwordPolicy(text, timedWords)
 	}
 
-	procTinyASRFileFinish.Call(filePtr)
-	drainNext()
-
-	text := strings.TrimSpace(cleanExcessiveDots(cleanSoundTags(outBuilder.String())))
 	return text, chosenLang, timedWords, nil
 }

@@ -1308,7 +1308,8 @@ func (s *SettingsApp) DownloadModel(id string) {
 		}
 
 		if IsTinyASRActive(id) {
-			files := TinyASRCoreFiles()
+			cfgCur := loadConfig()
+			files := TinyASRFilesForLanguages(effectiveTinyASRSpokenLanguages(cfgCur))
 			targetDir := filepath.Join(modelsDir, "tinyasr")
 			if err := os.MkdirAll(targetDir, 0755); err != nil {
 				wailsRuntime.EventsEmit(s.ctx, "model-download-error", id, err.Error())
@@ -2029,6 +2030,46 @@ func (s *SettingsApp) SetTinyASRLanguage(language string) {
 			}()
 		}
 	}
+}
+
+// SetTinyASRSpokenLanguages updates the exact list of languages TinyASR is allowed to detect
+// in Auto-Detect mode, preventing misdetection and unwanted pack downloads for unspoken languages.
+func (s *SettingsApp) SetTinyASRSpokenLanguages(languages []string) []string {
+	cfg := loadConfig()
+	cfg.TinyASRSpokenLanguages = languages
+	cleaned := effectiveTinyASRSpokenLanguages(cfg)
+	cfg.TinyASRSpokenLanguages = cleaned
+	cfg.TinyASRSpokenLanguagesConfigured = true
+	// Keep TinyASRLanguage in "auto" so spoken-language routing governs detection
+	cfg.TinyASRLanguage = "auto"
+	saveConfig(cfg)
+
+	// Pre-download all packs (plus core runtime files if missing) for EVERY selected spoken language
+	modelDir := ResolveTinyASRModelDir(cfg)
+	if IsTinyASRActive(cfg.ActiveModel) || IsTinyASRModelDownloaded(filepath.Join(getDataDir(cfg), "models")) {
+		go func(langs []string) {
+			// Ensure core runtime files (VAD, LID, TinyPar) exist if user selected TinyASR
+			for _, f := range TinyASRFilesForLanguages(langs) {
+				dest := filepath.Join(modelDir, f.Filename)
+				if fileExists(dest) {
+					continue
+				}
+				if strings.HasSuffix(f.Filename, ".tzf") {
+					// Use EnsureTinyASRPackDownloaded so live progress events fire cleanly
+					continue
+				}
+				if err := downloadGzippedFile(f.URL, dest, nil); err != nil {
+					fmt.Printf("[TinyASR] Background core file download %s failed: %v\n", f.Filename, err)
+				}
+			}
+			for _, lang := range langs {
+				if _, err := EnsureTinyASRPackDownloaded(modelDir, lang); err != nil {
+					fmt.Printf("[TinyASR] Background pack download for %s failed: %v\n", lang, err)
+				}
+			}
+		}(append([]string(nil), cleaned...))
+	}
+	return cleaned
 }
 
 func (s *SettingsApp) SetBilingualRoutingEnabled(enabled bool) {

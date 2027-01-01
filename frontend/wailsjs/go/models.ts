@@ -58,6 +58,8 @@ export namespace main {
 	    indic_transcribe_mode: string;
 	    indic_transcribe_language: string;
 	    tinyasr_language: string;
+	    tinyasr_spoken_languages: string[];
+	    tinyasr_spoken_languages_configured: boolean;
 	    punct_model_enabled: boolean;
 	    meeting_model: string;
 	    meeting_bilingual: boolean;
@@ -114,6 +116,8 @@ export namespace main {
 	        this.indic_transcribe_mode = source["indic_transcribe_mode"];
 	        this.indic_transcribe_language = source["indic_transcribe_language"];
 	        this.tinyasr_language = source["tinyasr_language"];
+	        this.tinyasr_spoken_languages = source["tinyasr_spoken_languages"];
+	        this.tinyasr_spoken_languages_configured = source["tinyasr_spoken_languages_configured"];
 	        this.punct_model_enabled = source["punct_model_enabled"];
 	        this.meeting_model = source["meeting_model"];
 	        this.meeting_bilingual = source["meeting_bilingual"];

@@ -154,6 +154,8 @@ export function SetStartOnStartup(arg1:boolean):Promise<void>;
 
 export function SetTinyASRLanguage(arg1:string):Promise<void>;
 
+export function SetTinyASRSpokenLanguages(arg1:Array<string>):Promise<Array<string>>;
+
 export function StartMeeting(arg1:string):Promise<string>;
 
 export function StopMeeting():Promise<string>;

@@ -168,6 +168,13 @@ float tinyasr_file_progress(const tinyasr_file *f); /* 0..1 of audio pushed so f
 float tinyasr_file_position(const tinyasr_file *f); /* decoded position in seconds; -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);
 
+/* LocalFlow M1+M2 Malayalam-English code-mixing extensions. */
+int32_t tinyasr_codemix_load(const uint8_t *data, size_t len);
+int32_t tinyasr_codemix_set_lexicon(const uint8_t *data, size_t len, int32_t word_bonus_milli, int32_t oov_pen_milli, int32_t prefix_pen_milli);
+int32_t tinyasr_codemix_add_words(const uint8_t *data, size_t len);
+void tinyasr_codemix_set_enabled(int32_t enabled);
+int32_t tinyasr_codemix_last_route(void);
+
 #ifdef __cplusplus
 }
 #endif

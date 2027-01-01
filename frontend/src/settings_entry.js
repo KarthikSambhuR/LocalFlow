@@ -25,6 +25,7 @@ import {
   renderOrbPreview
 } from './settings_handlers.js';
 import { setupMeetingsTab } from './meetings_handler.js';
+import { setupSpokenLanguagesPrompt } from './spoken_languages_modal.js';
 
 function setupWindowTitlebar() {
   const titlebar = document.getElementById('windowTitlebar');
@@ -244,4 +245,5 @@ export async function initSettingsApp() {
   setupBilingualRouting();
   setupPillStylePicker();
   setupOnboarding();
+  setupSpokenLanguagesPrompt();
 }

@@ -306,6 +306,10 @@ export function SetTinyASRLanguage(arg1) {
   return window['go']['main']['SettingsApp']['SetTinyASRLanguage'](arg1);
 }
 
+export function SetTinyASRSpokenLanguages(arg1) {
+  return window['go']['main']['SettingsApp']['SetTinyASRSpokenLanguages'](arg1);
+}
+
 export function StartMeeting(arg1) {
   return window['go']['main']['SettingsApp']['StartMeeting'](arg1);
 }
