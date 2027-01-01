@@ -47,17 +47,26 @@ func dictationGain(samples []float32, cfg Config) []float32 {
 var titleTerm = regexp.MustCompile("[A-Za-z][A-Za-z0-9_-]{2,39}(?:[.][A-Za-z0-9]{1,8})?")
 var distinctiveTerm = regexp.MustCompile("[a-z][A-Z]|[A-Z]{2}|[0-9._-]")
 
-// Pass only plausible identifiers, never the full window title as instructions.
+// Pass only plausible distinctive identifiers from the active window title across all app categories.
 func appTerms(ctx AppContextInfo) []string {
-	if ctx.Category != "dev" {
+	if ctx.WindowTitle == "" {
 		return nil
 	}
+	limit := 8
+	if ctx.Category == "dev" {
+		limit = 12
+	}
 	var words []string
-	for _, w := range titleTerm.FindAllString(ctx.WindowTitle, 24) {
+	seen := make(map[string]struct{}, limit)
+	for _, w := range titleTerm.FindAllString(ctx.WindowTitle, 32) {
 		if distinctiveTerm.MatchString(w) {
-			words = append(words, w)
+			low := strings.ToLower(w)
+			if _, dup := seen[low]; !dup {
+				seen[low] = struct{}{}
+				words = append(words, w)
+			}
 		}
-		if len(words) == 6 {
+		if len(words) == limit {
 			break
 		}
 	}
@@ -156,7 +165,21 @@ func refinementContext(cfg Config, ctx AppContextInfo, raw string, personal []st
 
 var protectedDetail = regexp.MustCompile("https?://[^[:space:]]+|[[:alnum:]_.+-]+@[[:alnum:].-]+|[0-9]+(?:[.:/-][0-9]+)*|--[A-Za-z][A-Za-z0-9-]*")
 
+func countMalayalamRunes(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x0D00 && r <= 0x0D7F {
+			n++
+		}
+	}
+	return n
+}
+
 func faithfulRefinement(raw, edited string) bool {
+	return faithfulRefinementWithConfidence(raw, edited, nil)
+}
+
+func faithfulRefinementWithConfidence(raw, edited string, cp *ConfidenceProfile) bool {
 	if strings.TrimSpace(edited) == "" {
 		return false
 	}
@@ -171,5 +194,50 @@ func faithfulRefinement(raw, edited string) bool {
 		}
 		return strings.Join(parts, " ")
 	}
-	return details(raw) == details(edited)
+	if details(raw) != details(edited) {
+		return false
+	}
+	// Script-preservation guardrail: prevent LLM from translating Malayalam speech into English
+	rawML := countMalayalamRunes(raw)
+	if rawML >= 4 {
+		editedML := countMalayalamRunes(edited)
+		if float64(editedML) < 0.65*float64(rawML) {
+			return false
+		}
+	}
+	// High-confidence acoustic anchor guardrail: ensure LLM does not hallucinate over
+	// clearly spoken high-confidence content words (>= 0.92, len >= 5).
+	if anchors := cp.HighConfidenceAnchors(raw); len(anchors) >= 3 {
+		editedNorms := make([]string, 0, len(b))
+		editedSet := make(map[string]struct{}, len(b))
+		for _, w := range b {
+			nw := normalizeAlphaNum(w)
+			if nw != "" {
+				editedNorms = append(editedNorms, nw)
+				editedSet[nw] = struct{}{}
+			}
+		}
+		kept := 0
+		for _, anc := range anchors {
+			if _, ok := editedSet[anc]; ok {
+				kept++
+				continue
+			}
+			// Allow minor inflection/spelling refinement within 40% weighted edit distance
+			maxD := float64(len([]rune(anc))) * 0.42
+			if maxD < 2.0 {
+				maxD = 2.0
+			}
+			for _, ew := range editedNorms {
+				if weightedEditDistanceBounded(anc, ew, maxD) <= maxD {
+					kept++
+					break
+				}
+			}
+		}
+		if float64(kept)/float64(len(anchors)) < 0.70 {
+			return false
+		}
+	}
+	return true
 }

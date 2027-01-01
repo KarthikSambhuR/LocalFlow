@@ -1757,6 +1757,10 @@ func (a *App) transcribe() {
 	effectiveDict, appContextHint := refinementContext(cfg, activeAppCtx, result, combinedDict)
 	var llmTimeUs int64
 	var appliedLearned []AppliedLearnedRule
+	a.mutex.Lock()
+	timedWords := a.lastTimedWords
+	a.mutex.Unlock()
+	confProfile := BuildConfidenceProfile(timedWords)
 	if !isBlank {
 		// L1 + deterministic accuracy pipeline (<1ms): Unicode NFC, Malayalam chillu & script spacing,
 		// disfluencies, stutters, voice commands, ITN, and homophones.
@@ -1766,19 +1770,20 @@ func (a *App) transcribe() {
 			result = restored
 		}
 		// L3: Prosodic/acoustic punctuation fusion & universal fallback (<1ms, word timestamps + F0 pitch tilt)
-		a.mutex.Lock()
-		timedWords := a.lastTimedWords
-		a.mutex.Unlock()
 		if len(timedWords) > 0 {
 			result = ApplyProsodicPunctuation(result, timedWords, cacheCopy, 16000)
 		}
 		// Re-apply L1 script spacing guard after L2/L3 punctuation edits
 		result = ApplyScriptSpacingGuard(result)
+		// Conversational style-adaptive Manglish conversion (<0.5 ms, works offline with or without LLM)
+		if cfg.ManglishEnabled && hasMalayalamScript(result) {
+			result = ConvertToNaturalManglish(result, cfg)
+		}
 		if cfg.SelfLearningEnabled {
-			result, appliedLearned = ApplyLearnedPersonalization(result, activeAppCtx.Category)
+			result, appliedLearned = ApplyLearnedPersonalizationWithConfidence(result, activeAppCtx.Category, confProfile)
 		}
 		if cfg.PhoneticDictEnabled {
-			result = ApplyPhoneticDictionary(result, combinedDict)
+			result = ApplyPhoneticDictionaryWithConfidence(result, combinedDict, confProfile)
 		}
 	}
 	if !isBlank && cfg.LLMEnabled {
@@ -1786,8 +1791,8 @@ func (a *App) transcribe() {
 		llmStart := time.Now()
 		if port := a.waitForLLMServerPort(15 * time.Second); port > 0 {
 			url := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
-			prompt := dictationPrompt(cfg, useConformer, effectiveDict, result) + appContextHint
-			refined, err := refineTextWithLLM(result, url, prompt, cfg.LLMEnableThinking)
+			prompt := dictationPrompt(cfg, useConformer, effectiveDict, result) + appContextHint + confProfile.BuildLLMConfidenceHint(result)
+			refined, err := refineTextWithLLMWithConfidence(result, url, prompt, cfg.LLMEnableThinking, confProfile)
 			if err != nil {
 				fmt.Printf("Refinement failed: %v. Keeping transcript.\n", err)
 			} else {
@@ -2180,6 +2185,10 @@ func buildS1MiniPrompt(rawText string, mode string, tone string) (systemPrompt s
 }
 
 func refineTextWithLLM(text string, serverUrl string, systemPrompt string, enableThinking bool) (string, error) {
+	return refineTextWithLLMWithConfidence(text, serverUrl, systemPrompt, enableThinking, nil)
+}
+
+func refineTextWithLLMWithConfidence(text string, serverUrl string, systemPrompt string, enableThinking bool, cp *ConfidenceProfile) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return "", fmt.Errorf("cannot refine empty text")
@@ -2258,7 +2267,7 @@ func refineTextWithLLM(text string, serverUrl string, systemPrompt string, enabl
 	}
 
 	refined := cleanLLMRefinement(llmResp.Choices[0].Message.Content)
-	if llmResp.Choices[0].FinishReason == "length" || !faithfulRefinement(text, refined) {
+	if llmResp.Choices[0].FinishReason == "length" || !faithfulRefinementWithConfidence(text, refined, cp) {
 		return "", fmt.Errorf("incomplete refinement or changed details")
 	}
 	return refined, nil
@@ -2508,9 +2517,12 @@ func (a *App) backgroundTranscriptionLoop() {
 		if directSpeechModel(cfg.ActiveModel) {
 			// Avoid repeated full decoding during capture. Commit only complete
 			// pause-bounded segments, leaving the final segment for release.
+			// TinyASR has an internal bounded sliding-window VAD segmenter, so give it 45s headroom.
 			limit := 25 * 16000
 			if IsIndicTranscribeActive(cfg.ActiveModel) {
 				limit = 30 * 16000
+			} else if IsTinyASRActive(cfg.ActiveModel) {
+				limit = 45 * 16000
 			}
 			if len(untranscribedSamples) > limit {
 				n := speechChunkLength(untranscribedSamples, limit)
@@ -2693,6 +2705,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 	a.mutex.Lock()
 	activeCtx := a.activeAppCtx
 	screenCtx := a.activeScreenCtx
+	chunkOffsetSec := float64(a.transcribedSamplesCount) / 16000.0
 	a.mutex.Unlock()
 	var hotwords []string
 	if cfg.PhoneticDictEnabled || cfg.AppContextEnabled || cfg.SelfLearningEnabled {
@@ -2748,6 +2761,10 @@ func (a *App) transcribeChunk(chunk []float32) string {
 			return ""
 		}
 		if len(words) > 0 {
+			for i := range words {
+				words[i].Start += chunkOffsetSec
+				words[i].End += chunkOffsetSec
+			}
 			a.mutex.Lock()
 			a.lastTimedWords = append(a.lastTimedWords, words...)
 			a.mutex.Unlock()
@@ -2841,6 +2858,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 
 	numSegments := int(C.whisper_full_n_segments(a.whisperCtx))
 	var resultBuilder strings.Builder
+	var whisperTimedWords []TimedWord
 	for i := 0; i < numSegments; i++ {
 		noSpeechProb := float32(C.whisper_full_get_segment_no_speech_prob(a.whisperCtx, C.int(i)))
 		segText := strings.TrimSpace(C.GoString(C.whisper_full_get_segment_text(a.whisperCtx, C.int(i))))
@@ -2850,21 +2868,56 @@ func (a *App) transcribeChunk(chunk []float32) string {
 		if noSpeechProb > 0.72 && isKnownHallucinationPhrase(segText) {
 			continue
 		}
-		// Compute average token probability for hallucination suppression
+		// Compute per-token probabilities for hallucination suppression + Priority-0 confidence propagation
 		nTok := int(C.whisper_full_n_tokens(a.whisperCtx, C.int(i)))
-		if nTok > 0 && isKnownHallucinationPhrase(segText) {
-			var pSum float32
-			for j := 0; j < nTok; j++ {
-				pSum += float32(C.whisper_full_get_token_p(a.whisperCtx, C.int(i), C.int(j)))
-			}
-			if pSum/float32(nTok) < 0.35 {
+		var pSum float32
+		var pMin float32 = 1.0
+		var pCnt int
+		for j := 0; j < nTok; j++ {
+			tokStr := C.GoString(C.whisper_full_get_token_text(a.whisperCtx, C.int(i), C.int(j)))
+			if strings.HasPrefix(tokStr, "[_") || strings.HasPrefix(tokStr, "<|") {
 				continue
+			}
+			p := float32(C.whisper_full_get_token_p(a.whisperCtx, C.int(i), C.int(j)))
+			pSum += p
+			if p < pMin {
+				pMin = p
+			}
+			pCnt++
+		}
+		if pCnt > 0 && isKnownHallucinationPhrase(segText) && pSum/float32(pCnt) < 0.35 {
+			continue
+		}
+		// Emit word-level TimedWords with chunk-offset timestamps & calibrated confidence for Whisper
+		segStart := chunkOffsetSec + float64(C.whisper_full_get_segment_t0(a.whisperCtx, C.int(i)))*0.01
+		segEnd := chunkOffsetSec + float64(C.whisper_full_get_segment_t1(a.whisperCtx, C.int(i)))*0.01
+		segWords := strings.Fields(segText)
+		if len(segWords) > 0 && pCnt > 0 {
+			segConf := 0.5*(pSum/float32(pCnt)) + 0.5*pMin
+			if segConf < 0.01 {
+				segConf = 0.01
+			} else if segConf > 1.0 {
+				segConf = 1.0
+			}
+			step := (segEnd - segStart) / float64(len(segWords))
+			for wi, sw := range segWords {
+				whisperTimedWords = append(whisperTimedWords, TimedWord{
+					Text:       sw,
+					Start:      segStart + float64(wi)*step,
+					End:        segStart + float64(wi+1)*step,
+					Confidence: segConf,
+				})
 			}
 		}
 		if resultBuilder.Len() > 0 {
 			resultBuilder.WriteByte(' ')
 		}
 		resultBuilder.WriteString(segText)
+	}
+	if len(whisperTimedWords) > 0 {
+		a.mutex.Lock()
+		a.lastTimedWords = append(a.lastTimedWords, whisperTimedWords...)
+		a.mutex.Unlock()
 	}
 	if langC != nil {
 		C.free(unsafe.Pointer(langC))

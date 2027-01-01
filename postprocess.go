@@ -17,8 +17,10 @@ var (
 	multiSpaceLineRe = regexp.MustCompile(`[ \t]{2,}`)
 	spaceBeforePncRe = regexp.MustCompile(`\s+([,.!?;:])`)
 	ellipsisLowerRe  = regexp.MustCompile(`(?:\.{2,}|…)+([ \t]+)(\p{Ll})`)
-	ellipsisOtherRe  = regexp.MustCompile(`(?:\.{2,}|…)+`)
-	dupPunctRe       = regexp.MustCompile(`([,.!?])[,.]+`)
+	ellipsisOtherRe      = regexp.MustCompile(`(?:\.{2,}|…)+`)
+	dupPunctRe           = regexp.MustCompile(`([,.!?])[,.]+`)
+	manglishHyphenSufRe  = regexp.MustCompile(`([A-Za-z0-9]+)[ \t]+-[ \t]+([\x{0D00}-\x{0D7F}]+)`)
+	manglishSpacedDashRe = regexp.MustCompile(`([A-Za-z0-9]+)-[ \t]+([\x{0D00}-\x{0D7F}]+)`)
 )
 
 // ApplyNonLLMPostProcess runs a fast (<1ms) deterministic accuracy & polish pipeline
@@ -96,14 +98,48 @@ func ApplyNonLLMPostProcess(text string, appCategory string) string {
 	// 6. Lightweight context-aware homophone & compound tech disambiguator
 	text = disambiguateHomophones(text, appCategory)
 
-	// 7. Clean excessive dots/ellipses (e.g. TinyASR "..." pause tokens), L1 script spacing, and sentence-start capitalization
+	// 7. Clean excessive dots/ellipses (e.g. TinyASR "..." pause tokens), stray trailing quotes (e.g. ".'"), Manglish suffix hyphens, L1 script spacing, and sentence-start capitalization
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		line = cleanExcessiveDots(line)
+		line = stripStrayTrailingQuotes(line)
+		line = manglishHyphenSufRe.ReplaceAllString(line, "$1-$2")
+		line = manglishSpacedDashRe.ReplaceAllString(line, "$1-$2")
 		line = ApplyScriptSpacingGuard(line)
 		lines[i] = capitalizeSentenceStarts(strings.TrimSpace(line))
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// stripStrayTrailingQuotes removes unmatched trailing apostrophes/single quotes
+// (such as TinyASR's occasional "പറയുന്നത്.'" or "done.'") while preserving balanced
+// quoted phrases and mid-word contractions like "don't".
+func stripStrayTrailingQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) > 0 {
+		last := s[len(s)-1]
+		isTrailingSingle := last == '\'' || strings.HasSuffix(s, "\u2019") || strings.HasSuffix(s, "\u2018")
+		if !isTrailingSingle {
+			break
+		}
+		// Trim the trailing quote candidate
+		trimmed := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, "\u2019"), "\u2018"), "'")
+		// Count standalone opening quotes (start of string or preceded by whitespace/open-paren)
+		openQuotes := 0
+		prevSpace := true
+		for _, r := range trimmed {
+			if (r == '\'' || r == '\u2018') && prevSpace {
+				openQuotes++
+			}
+			prevSpace = unicode.IsSpace(r) || r == '(' || r == '[' || r == '"'
+		}
+		if openQuotes > 0 {
+			// There is a matching opening quote on this line; keep the closing quote
+			break
+		}
+		s = strings.TrimSpace(trimmed)
+	}
+	return s
 }
 
 // cleanExcessiveDots collapses spammy ellipses ("...", "..", "…") emitted by ASR models
@@ -193,6 +229,13 @@ var homophoneRules = []phraseReplace{
 	{re: regexp.MustCompile(`\bTheir\s+(is|are|was|were)\b`), repl: "There $1"},
 }
 
+// Contextual "eye" -> "I" disambiguator: fixes homophone collapse in small multilingual
+// ASR packs (e.g. "eye think", "eye guess", "eye speaking") while protecting anatomical
+// noun phrases ("my eye", "the eye", "an eye", "left/right eye").
+var (
+	eyePronounRe = regexp.MustCompile(`(?i)\b(my|the|an|one|left|right|each|every|his|her|your|our|their|good|bad|blind|naked|third|evil|red|dry|sore|pink|black|blue|brown|green|glass|bulls?|bird'?s?)\s+eye\b|\beye\s+(am|was|have|had|will|would|can|could|should|shall|might|must|do|did|don't|didn't|won't|can't|couldn't|wouldn't|shouldn't|think|thought|guess|mean|meant|know|knew|want|wanted|need|needed|like|liked|love|loved|just|also|still|only|really|actually|literally|probably|always|never|usually|often|sometimes|speaking|saying|trying|going|doing|working|using|getting|making|taking|looking|seeing|feeling|talking|typing|testing|running|building|checking|said|told|got|felt|saw|heard|found|made|took|gave|went|came|tried|used|noticed|believe|hope|remember|wonder|prefer|agree|suppose|assume|expect)\b`)
+)
+
 func disambiguateHomophones(text string, appCategory string) string {
 	isDev := appCategory == "dev"
 	for _, r := range homophoneRules {
@@ -200,6 +243,19 @@ func disambiguateHomophones(text string, appCategory string) string {
 			continue
 		}
 		text = r.re.ReplaceAllString(text, r.repl)
+	}
+	if strings.Contains(strings.ToLower(text), "eye") {
+		text = eyePronounRe.ReplaceAllStringFunc(text, func(m string) string {
+			sub := eyePronounRe.FindStringSubmatch(m)
+			// If group 1 matched (determiner/adjective before "eye"), preserve anatomical "eye"
+			if len(sub) >= 3 && sub[1] != "" {
+				return m
+			}
+			if len(sub) >= 3 && sub[2] != "" {
+				return "I " + sub[2]
+			}
+			return m
+		})
 	}
 	return text
 }

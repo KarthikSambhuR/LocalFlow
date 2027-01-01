@@ -278,6 +278,12 @@ func extractEditHunks(pasted, edited string) []editHunk {
 // ApplyLearnedPersonalization applies auto-enabled learned corrections (<50 us via O(1) map)
 // respecting global, app-category, and bigram context scopes, plus learned per-app style rules.
 func ApplyLearnedPersonalization(text string, appCategory string) (string, []AppliedLearnedRule) {
+	return ApplyLearnedPersonalizationWithConfidence(text, appCategory, nil)
+}
+
+// ApplyLearnedPersonalizationWithConfidence uses calibrated per-word ASR confidence to protect
+// high-confidence words from fuzzy phonetic-cluster generalization while always applying exact rules.
+func ApplyLearnedPersonalizationWithConfidence(text string, appCategory string, cp *ConfidenceProfile) (string, []AppliedLearnedRule) {
 	if strings.TrimSpace(text) == "" {
 		return text, nil
 	}
@@ -338,9 +344,8 @@ func ApplyLearnedPersonalization(text string, appCategory string) (string, []App
 					var best *LearnedCorrection
 					if cands, ok := byWrong[joined]; ok && len(cands) > 0 {
 						best = pickBestLearnedRule(cands, appCategory, prevNorm, nextNorm)
-					} else if span == 1 && len(joined) >= 5 && !isCommonEnglishWord(joined) && len(byPK) > 0 {
-						// Phonetic cluster generalization: if user taught "Shambhwar" -> "Sambhu R",
-						// automatically generalize to acoustically close variants like "Shambhoor" / "Shambuar"!
+					} else if span == 1 && len(joined) >= 5 && !isCommonEnglishWord(joined) && len(byPK) > 0 && !cp.IsLocked(cp.TokenConfidenceAt(tokens, i)) {
+						// Phonetic cluster generalization: skip locked high-confidence words to avoid false drift
 						if pk := phoneticKey(joined); len(pk) >= 3 {
 							if pkCands, ok := byPK[pk[:3]]; ok && len(pkCands) > 0 {
 								best = pickBestPhoneticLearnedRule(joined, pkCands, appCategory, prevNorm, nextNorm)

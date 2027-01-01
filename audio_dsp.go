@@ -48,21 +48,15 @@ func preprocessAudioForASR(samples []float32, cfg Config) []float32 {
 		return nil
 	}
 
-	// 3. Peak-Safe RMS Loudness Normalization (-20 dBFS => RMS ~0.09)
-	// Boosts quiet mics cleanly while capping gain by the waveform peak so speech
-	// transients are NEVER brickwalled or distorted into the limiter.
+	// 3. Soft-Knee Dynamic Range Compressor + RMS Loudness Normalization (-20 dBFS => RMS ~0.09)
+	// Unlike single-peak global scaling (where one loud plosive/cough caps gain to 1.0 for the whole clip),
+	// this brings active speech RMS cleanly to target while smoothly compressing transient peaks above 0.78
+	// via a tanh soft-knee limiter (hard ceiling 0.96, zero brickwall clipping).
 	targetRMS := float32(0.09)
 	maxGain := float32(6.0)
 	if cfg.InputBoostEnabled && cfg.InputBoostGain > 1.0 {
 		targetRMS = float32(0.11)
 		maxGain = float32(math.Min(float64(cfg.InputBoostGain), 10.0))
-	}
-
-	var peak float32
-	for _, x := range trimmed {
-		if ax := float32(math.Abs(float64(x))); ax > peak {
-			peak = ax
-		}
 	}
 
 	gain := float32(1.0)
@@ -72,14 +66,22 @@ func preprocessAudioForASR(samples []float32, cfg Config) []float32 {
 			gain = maxGain
 		}
 	}
-	// Peak-safe ceiling: never let peaks exceed 0.95 (prevents clipping/distortion).
-	if peak > 1e-4 && peak*gain > 0.95 {
-		gain = 0.95 / peak
-	}
 
 	if gain > 1.02 {
+		const knee = 0.78
+		const headroom = 0.18 // knee + headroom = 0.96 max ceiling
 		for i, x := range trimmed {
-			trimmed[i] = x * gain
+			y := float64(x * gain)
+			ay := math.Abs(y)
+			if ay > knee {
+				compressed := knee + headroom*math.Tanh((ay-knee)/headroom)
+				if y < 0 {
+					y = -compressed
+				} else {
+					y = compressed
+				}
+			}
+			trimmed[i] = float32(y)
 		}
 	}
 

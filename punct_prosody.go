@@ -11,12 +11,14 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// TimedWord represents a single ASR word with start/end timestamps (in seconds).
+// TimedWord represents a single ASR word with start/end timestamps (in seconds)
+// and optional calibrated acoustic confidence in (0, 1].
 type TimedWord struct {
-	Text  string
-	Start float64
-	End   float64
-	Join  bool
+	Text       string
+	Start      float64
+	End        float64
+	Join       bool
+	Confidence float32
 }
 
 // ── L1: Unicode Spacing & Script Guard (<0.2 ms, 0 MB) ──────────────────────

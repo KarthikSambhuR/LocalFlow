@@ -1074,9 +1074,13 @@ func polishExactLineIdx(text string, idx *dictIndex) string {
 
 // ApplyPhoneticDictionary applies safe, fast phonetic & fuzzy dictionary
 // corrections before optional LLM refinement.
-// Supports N-word phrases, merged suffixes, weighted phonetic distance, and
-// common-English-word protection.
 func ApplyPhoneticDictionary(text string, dictWords []string) string {
+	return ApplyPhoneticDictionaryWithConfidence(text, dictWords, nil)
+}
+
+// ApplyPhoneticDictionaryWithConfidence uses calibrated per-word ASR confidence (when available)
+// to lock high-confidence words against fuzzy drift while widening phonetic rescue on uncertain words.
+func ApplyPhoneticDictionaryWithConfidence(text string, dictWords []string, cp *ConfidenceProfile) string {
 	if len(dictWords) == 0 {
 		return text
 	}
@@ -1084,10 +1088,23 @@ func ApplyPhoneticDictionary(text string, dictWords []string) string {
 	if len(idx.entries) == 0 {
 		return text
 	}
-	return mapDictionaryLinesIdx(text, idx, polishPhoneticLineIdx)
+	if !strings.Contains(text, "\n") {
+		return polishPhoneticLineIdxConf(text, idx, cp)
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			lines[i] = polishPhoneticLineIdxConf(line, idx, cp)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func polishPhoneticLineIdx(text string, idx *dictIndex) string {
+	return polishPhoneticLineIdxConf(text, idx, nil)
+}
+
+func polishPhoneticLineIdxConf(text string, idx *dictIndex, cp *ConfidenceProfile) string {
 	if strings.TrimSpace(text) == "" || len(idx.entries) == 0 {
 		return text
 	}
@@ -1122,12 +1139,21 @@ func polishPhoneticLineIdx(text string, idx *dictIndex) string {
 				continue
 			}
 
-			// O(1) exact primary match
+			// O(1) exact primary match (always enforce casing/spacing)
 			if e, ok := idx.exactPrimary[joined]; ok {
 				out = append(out, pFirst+e.original+lastSuffix)
 				i += span - 1
 				matchedSpan = true
 				break
+			}
+
+			spanConf := cp.SpanConfidence(tokens, i, i+span)
+			if cp.IsLocked(spanConf) {
+				continue
+			}
+			uncertainBoost := 0.0
+			if cp.IsUncertain(spanConf) {
+				uncertainBoost = 0.4
 			}
 
 			jLen := utf8.RuneCountInString(joined)
@@ -1139,9 +1165,9 @@ func polishPhoneticLineIdx(text string, idx *dictIndex) string {
 					}
 					if e.wordCount >= 2 || span == 2 {
 						phoneticHit := pkJoined != "" && pkJoined == e.pk
-						maxDist := 1.5
+						maxDist := 1.5 + uncertainBoost
 						if phoneticHit {
-							maxDist = 2.5
+							maxDist = 2.5 + uncertainBoost
 						}
 						wDist := weightedEditDistanceBounded(joined, e.norm, maxDist)
 						if wDist <= maxDist {
@@ -1175,8 +1201,17 @@ func polishPhoneticLineIdx(text string, idx *dictIndex) string {
 			continue
 		}
 
+		tokConf := cp.TokenConfidenceAt(tokens, i)
+		// Lock high-confidence words against fuzzy phonetic overrides
+		if cp.IsLocked(tokConf) {
+			out = append(out, tokens[i])
+			continue
+		}
+
 		coreLen := utf8.RuneCountInString(normCore)
-		if coreLen <= 3 || isCommonEnglishWord(normCore) {
+		isCommon := isCommonEnglishWord(normCore)
+		isUncertain := cp.IsUncertain(tokConf)
+		if coreLen <= 3 || (isCommon && !isUncertain) {
 			out = append(out, tokens[i])
 			continue
 		}
@@ -1184,6 +1219,10 @@ func polishPhoneticLineIdx(text string, idx *dictIndex) string {
 		variants := buildSpokenVariants(normCore)
 		bestWord := ""
 		bestScore := 0.0
+		uncertainBoost := 0.0
+		if isUncertain && !isCommon {
+			uncertainBoost = 0.4
+		}
 
 		for _, e := range idx.entries {
 			if e.runeLen <= 3 {
@@ -1194,12 +1233,19 @@ func polishPhoneticLineIdx(text string, idx *dictIndex) string {
 				nearPhonetic := !phoneticMatch && v.pk != "" && e.pk != "" && editDistanceAtMost1(v.pk, e.pk)
 
 				maxDist := 0.0
-				if phoneticMatch {
-					maxDist = 2.2
+				if isCommon {
+					// Uncertain common-word collision: only rescue on exact phonetic key + tight distance
+					if phoneticMatch && v.runeLen >= 5 {
+						maxDist = 1.4
+					} else {
+						continue
+					}
+				} else if phoneticMatch {
+					maxDist = 2.2 + uncertainBoost
 				} else if nearPhonetic && v.runeLen >= 5 {
-					maxDist = 1.8
+					maxDist = 1.8 + uncertainBoost
 				} else if v.runeLen >= 5 {
-					maxDist = 1.2
+					maxDist = 1.2 + uncertainBoost
 				} else {
 					continue
 				}
