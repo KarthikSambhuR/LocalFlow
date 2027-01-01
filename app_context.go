@@ -210,32 +210,34 @@ func promptHintForCategory(category, appLabel string, isTab bool) string {
 	if isTab {
 		kind = "web tab"
 	}
+	var hint string
 	switch category {
 	case "dev":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a developer/IDE/terminal %s (%s). Preserve technical jargon, code identifiers, CLI flags, APIs, file paths, camelCase/snake_case, and acronyms verbatim; do not autocorrect technical terms into everyday words.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a developer/IDE/terminal %s (%s). Preserve technical jargon, code identifiers, CLI flags, APIs, file paths, camelCase/snake_case, and acronyms verbatim; do not autocorrect technical terms into everyday words.", kind, appLabel)
 	case "design":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a design %s (%s). Preserve UI/UX and design terminology (frames, layers, components, auto-layout, hex codes, kerning, typography, vectors, padding) accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a design %s (%s). Preserve UI/UX and design terminology (frames, layers, components, auto-layout, hex codes, kerning, typography, vectors, padding) accurately.", kind, appLabel)
 	case "business":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a business/finance %s (%s). Preserve business acronyms (KPI, OKR, ARR, EBITDA, ROI, SaaS, CRM) and keep phrasing clear and executive-ready.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a business/finance %s (%s). Preserve business acronyms (KPI, OKR, ARR, EBITDA, ROI, SaaS, CRM) and keep phrasing clear and executive-ready.", kind, appLabel)
 	case "education":
-		return fmt.Sprintf("\nApplication context: The user is dictating into an education/academic %s (%s). Preserve academic, teaching, and STEM terminology accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into an education/academic %s (%s). Preserve academic, teaching, and STEM terminology accurately.", kind, appLabel)
 	case "medical":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a medical/clinical %s (%s). Preserve clinical, anatomical, diagnostic, and medication terminology accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a medical/clinical %s (%s). Preserve clinical, anatomical, diagnostic, and medication terminology accurately.", kind, appLabel)
 	case "video":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a video editing or streaming %s (%s). Preserve video production terminology (codecs, frame rates, color grading, LUTs, keyframes, timelines, OBS) accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a video editing or streaming %s (%s). Preserve video production terminology (codecs, frame rates, color grading, LUTs, keyframes, timelines, OBS) accurately.", kind, appLabel)
 	case "gaming":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a gaming or esports %s (%s). Preserve gaming slang, callouts, stats, and game titles accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a gaming or esports %s (%s). Preserve gaming slang, callouts, stats, and game titles accurately.", kind, appLabel)
 	case "legal":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a legal %s (%s). Preserve legal terminology, citations, and formal phrasing accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a legal %s (%s). Preserve legal terminology, citations, and formal phrasing accurately.", kind, appLabel)
 	case "music":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a music/audio production %s (%s). Preserve DAW, mixing, mastering, MIDI, EQ, and audio engineering terms accurately.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a music/audio production %s (%s). Preserve DAW, mixing, mastering, MIDI, EQ, and audio engineering terms accurately.", kind, appLabel)
 	case "writing":
-		return fmt.Sprintf("\nApplication context: The user is dictating into an email or document %s (%s). Format into clean, well-punctuated sentences and paragraphs.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into an email or document %s (%s). Format into clean, well-punctuated sentences and paragraphs.", kind, appLabel)
 	case "chat":
-		return fmt.Sprintf("\nApplication context: The user is dictating into a messaging %s (%s). Keep phrasing natural, concise, and conversational.", kind, appLabel)
+		hint = fmt.Sprintf("\nApplication context: The user is dictating into a messaging %s (%s). Keep phrasing natural, concise, and conversational.", kind, appLabel)
 	default:
 		return ""
 	}
+	return hint + " Always preserve the transcript's original language(s) and script(s)."
 }
 
 // ClassifyAppContext maps a Windows process name and window title into a

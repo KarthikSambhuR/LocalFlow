@@ -175,11 +175,25 @@ func countMalayalamRunes(s string) int {
 	return n
 }
 
+func countNonLatinLetters(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0x024F && ((r >= 0x0D00 && r <= 0x0D7F) || (r >= 0x0900 && r <= 0x0D7F) || (r >= 0x0600 && r <= 0x06FF) || isCJKRune(r) || (r >= 0x0400 && r <= 0x04FF)) {
+			n++
+		}
+	}
+	return n
+}
+
 func faithfulRefinement(raw, edited string) bool {
-	return faithfulRefinementWithConfidence(raw, edited, nil)
+	return faithfulRefinementWithOptions(raw, edited, nil, false)
 }
 
 func faithfulRefinementWithConfidence(raw, edited string, cp *ConfidenceProfile) bool {
+	return faithfulRefinementWithOptions(raw, edited, cp, false)
+}
+
+func faithfulRefinementWithOptions(raw, edited string, cp *ConfidenceProfile, allowScriptChange bool) bool {
 	if strings.TrimSpace(edited) == "" {
 		return false
 	}
@@ -197,12 +211,21 @@ func faithfulRefinementWithConfidence(raw, edited string, cp *ConfidenceProfile)
 	if details(raw) != details(edited) {
 		return false
 	}
-	// Script-preservation guardrail: prevent LLM from translating Malayalam speech into English
-	rawML := countMalayalamRunes(raw)
-	if rawML >= 4 {
-		editedML := countMalayalamRunes(edited)
-		if float64(editedML) < 0.65*float64(rawML) {
-			return false
+	// Script-preservation guardrail: prevent LLM from translating Malayalam/Hindi/Indic/non-Latin speech into English
+	if !allowScriptChange {
+		rawML := countMalayalamRunes(raw)
+		if rawML >= 4 {
+			editedML := countMalayalamRunes(edited)
+			if float64(editedML) < 0.65*float64(rawML) {
+				return false
+			}
+		}
+		rawNonLat := countNonLatinLetters(raw)
+		if rawNonLat >= 4 {
+			editedNonLat := countNonLatinLetters(edited)
+			if float64(editedNonLat) < 0.65*float64(rawNonLat) {
+				return false
+			}
 		}
 	}
 	// High-confidence acoustic anchor guardrail: ensure LLM does not hallucinate over

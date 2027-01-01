@@ -1787,22 +1787,28 @@ func (a *App) transcribe() {
 		}
 	}
 	if !isBlank && cfg.LLMEnabled {
-		runtime.EventsEmit(a.ctx, "recording-state", "refining")
-		llmStart := time.Now()
-		if port := a.waitForLLMServerPort(15 * time.Second); port > 0 {
-			url := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
-			prompt := dictationPrompt(cfg, useConformer, effectiveDict, result) + appContextHint + confProfile.BuildLLMConfidenceHint(result)
-			refined, err := refineTextWithLLMWithConfidence(result, url, prompt, cfg.LLMEnableThinking, confProfile)
-			if err != nil {
-				fmt.Printf("Refinement failed: %v. Keeping transcript.\n", err)
-			} else {
-				result = refined
-				if cfg.PhoneticDictEnabled {
-					result = ApplyExactDictionaryPolish(result, combinedDict)
+		if shouldSkipS1Mini(result, cfg, useConformer) {
+			fmt.Println("[LLM] Skipping English-only S1-Mini for non-English/code-mixed/Manglish transcript")
+		} else {
+			runtime.EventsEmit(a.ctx, "recording-state", "refining")
+			llmStart := time.Now()
+			if port := a.waitForLLMServerPort(15 * time.Second); port > 0 {
+				url := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", port)
+				scenario := detectPromptScenario(result, cfg, useConformer)
+				prompt := dictationPrompt(cfg, useConformer, effectiveDict, result) + appContextHint + confProfile.BuildLLMConfidenceHint(result)
+				allowScriptChange := scenario == scenarioConvertToManglish
+				refined, err := refineTextWithLLMOptions(result, url, prompt, cfg.LLMEnableThinking, confProfile, allowScriptChange)
+				if err != nil {
+					fmt.Printf("Refinement failed: %v. Keeping transcript.\n", err)
+				} else {
+					result = refined
+					if cfg.PhoneticDictEnabled {
+						result = ApplyExactDictionaryPolish(result, combinedDict)
+					}
 				}
 			}
+			llmTimeUs = time.Since(llmStart).Microseconds()
 		}
-		llmTimeUs = time.Since(llmStart).Microseconds()
 	}
 	if isBlank {
 		fmt.Println("Blank transcription; samples:", len(cacheCopy), "duration_ms:", durationMs, "whisper_failed:", whisperFailed)
@@ -2185,10 +2191,14 @@ func buildS1MiniPrompt(rawText string, mode string, tone string) (systemPrompt s
 }
 
 func refineTextWithLLM(text string, serverUrl string, systemPrompt string, enableThinking bool) (string, error) {
-	return refineTextWithLLMWithConfidence(text, serverUrl, systemPrompt, enableThinking, nil)
+	return refineTextWithLLMOptions(text, serverUrl, systemPrompt, enableThinking, nil, false)
 }
 
 func refineTextWithLLMWithConfidence(text string, serverUrl string, systemPrompt string, enableThinking bool, cp *ConfidenceProfile) (string, error) {
+	return refineTextWithLLMOptions(text, serverUrl, systemPrompt, enableThinking, cp, false)
+}
+
+func refineTextWithLLMOptions(text string, serverUrl string, systemPrompt string, enableThinking bool, cp *ConfidenceProfile, allowScriptChange bool) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return "", fmt.Errorf("cannot refine empty text")
@@ -2267,7 +2277,7 @@ func refineTextWithLLMWithConfidence(text string, serverUrl string, systemPrompt
 	}
 
 	refined := cleanLLMRefinement(llmResp.Choices[0].Message.Content)
-	if llmResp.Choices[0].FinishReason == "length" || !faithfulRefinementWithConfidence(text, refined, cp) {
+	if llmResp.Choices[0].FinishReason == "length" || !faithfulRefinementWithOptions(text, refined, cp, allowScriptChange) {
 		return "", fmt.Errorf("incomplete refinement or changed details")
 	}
 	return refined, nil
@@ -3034,9 +3044,9 @@ func buildGemmaAudioChunkPrompt(cfg Config) string {
 	if !strings.EqualFold(lang, "auto") {
 		target = lang
 	}
-	prompt := "Transcribe the following speech segment in " + target + ". Keep any English technical terms and language switches as spoken. Write numbers as digits. Return just the transcript with punctuation. Do not summarize or answer questions. For silence return [silence]."
+	prompt := "Transcribe the following speech segment in " + target + ". Keep every language switch and English technical term in its exact spoken language and script. NEVER translate between languages. Write numbers as digits. Return just the transcript with punctuation. Do not summarize or answer questions. For silence return [silence]."
 	if cfg.GemmaAudioManglish {
-		prompt += " Write Malayalam words in Latin letters (Manglish), keeping English words unchanged."
+		prompt += " Write Malayalam words in natural conversational Latin letters (Manglish, e.g. 'njan' not 'njaan'), keeping English words unchanged and never translating Malayalam into English."
 	}
 	return prompt
 }

@@ -15,14 +15,8 @@ func directSpeechModel(name string) bool {
 
 func dictationPrompt(cfg Config, conformer bool, words []string, raw string) string {
 	mappings, _ := GetTransliterations()
-	sarvam := cfg.LLMActiveModel == "sarvam-1-Q4_K_M.gguf"
-	convert := conformer && cfg.ManglishEnabled && !sarvam
-	onlyMalayalam := conformer && !convert && (sarvam || strings.Contains(strings.ToLower(cfg.LLMActiveModel), "gemma"))
-	if isGemmaAudioSTTModel(cfg.ActiveModel) {
-		convert = cfg.GemmaAudioManglish && containsMalayalam(raw)
-		onlyMalayalam = !convert && strings.EqualFold(cfg.GemmaAudioLanguage, "Malayalam") && containsMalayalam(raw)
-	}
-	return getSystemPrompt(cfg.LLMRefinementMode, cfg.LLMTone, words, mappings, convert, onlyMalayalam, cfg.ManglishExample1, cfg.ManglishExample2, cfg.ManglishExample3, cfg.ManglishExample4, cfg.ManglishExample5, raw)
+	scenario := detectPromptScenario(raw, cfg, conformer)
+	return buildScenarioSystemPrompt(scenario, cfg, conformer, words, mappings, raw)
 }
 
 func (a *App) transcribeAudioWithGemma(samples []float32) (string, error) {
