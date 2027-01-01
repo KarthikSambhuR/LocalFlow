@@ -2042,6 +2042,26 @@ func (s *SettingsApp) SetTinyASRSpokenLanguages(languages []string) []string {
 	cfg.TinyASRSpokenLanguagesConfigured = true
 	// Keep TinyASRLanguage in "auto" so spoken-language routing governs detection
 	cfg.TinyASRLanguage = "auto"
+	// Sync Indic-Transcribe language & code-mixed mode cleanly from the unified spoken-language profile
+	indicSupported := map[string]bool{
+		"hi": true, "ml": true, "ta": true, "te": true, "kn": true, "bn": true,
+		"mr": true, "gu": true, "pa": true, "or": true, "as": true, "ur": true,
+	}
+	hasEN := false
+	firstIndic := ""
+	for _, code := range cleaned {
+		if code == "en" {
+			hasEN = true
+		} else if indicSupported[code] && firstIndic == "" {
+			firstIndic = code
+		}
+	}
+	if firstIndic != "" {
+		cfg.IndicTranscribeLanguage = firstIndic
+		if hasEN && cfg.IndicTranscribeMode == "" {
+			cfg.IndicTranscribeMode = "mixed"
+		}
+	}
 	saveConfig(cfg)
 
 	// Pre-download all packs (plus core runtime files if missing) for EVERY selected spoken language

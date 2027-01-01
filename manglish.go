@@ -416,11 +416,36 @@ func applyStyleToWord(w string, style ManglishStyle) string {
 	return w
 }
 
-// transliterateMalayalamWord converts a single Malayalam-script word into natural conversational Manglish.
+// transliterateMalayalamWord converts a single Malayalam-script word into natural conversational Manglish
+// using a 4-tier cascade:
+//  1. Curated core conversational lexicon (accent-adapted)
+//  2. 45k AI4Bharat Aksharantar / Google Dakshina human-typed variant lexicon + personal accent reranker
+//  3. Neural BiGRU + Bahdanau Attention Char Seq2Seq (beam=4) + personal accent reranker
+//  4. Rule-based phonological fallback
 func transliterateMalayalamWord(word string, style ManglishStyle) string {
 	word = malayalamChilluReplacer.Replace(norm.NFC.String(word))
 	if mapped, ok := conversationalManglishLexicon[word]; ok {
 		return applyStyleToWord(mapped, style)
+	}
+
+	ensureManglishModelsLoaded()
+
+	// Tier 2: 45k human-typed multi-variant lexicon (O(1) lookup + accent reranker)
+	if len(manglishHumanLex) > 0 {
+		if variants, ok := manglishHumanLex[word]; ok && len(variants) > 0 {
+			if best := rankManglishCandidates(variants, nil, style); best != "" {
+				return best
+			}
+		}
+	}
+
+	// Tier 3: Neural Char BiGRU + Bahdanau Attention Seq2Seq (beam=4 + accent reranker)
+	if manglishSeq2Seq != nil {
+		if cands, scores := manglishSeq2Seq.beamDecode(word, 4); len(cands) > 0 {
+			if best := rankManglishCandidates(cands, scores, style); best != "" {
+				return best
+			}
+		}
 	}
 
 	runes := []rune(word)

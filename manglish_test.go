@@ -49,3 +49,32 @@ func TestManglishAdaptsToUserTypingAccent(t *testing.T) {
 		t.Errorf("expected casual drop-u + single-a + single-k accent, got %q", gotB)
 	}
 }
+
+func TestNeuralManglishScreenshotAndVoicingCases(t *testing.T) {
+	cfg := Config{
+		ManglishEnabled:  true,
+		ManglishExample1: "Njan innale officeil poyi, enth cheyyunnu?",
+		ManglishExample2: "Enikk nale varan pattilla.",
+	}
+	s1 := ConvertToNaturalManglish("മച്ചാനെ എങ്ങനെ പോകുന്ന ജീവിതമൊക്കെ.", cfg)
+	t.Logf("Screenshot 1 -> %q", s1)
+	low1 := strings.ToLower(s1)
+	if !strings.Contains(low1, "machan") || strings.Contains(low1, "vechanu") || strings.Contains(low1, "machine") {
+		t.Errorf("screenshot 1 mangled: %q", s1)
+	}
+
+	s2 := ConvertToNaturalManglish("മച്ചാനേ എന്നെ കൊണ്ട് വിശേഷം സുഖമല്ലേ.", cfg)
+	t.Logf("Screenshot 2 -> %q", s2)
+	low2 := strings.ToLower(s2)
+	if !strings.Contains(low2, "machan") || strings.Contains(low2, "machine") || !strings.Contains(low2, "sukhamalle") {
+		t.Errorf("screenshot 2 mangled: %q", s2)
+	}
+
+	// Intervocalic voicing & loanwords handled by Aksharantar/Dakshina + Neural Seq2Seq
+	s3 := ConvertToNaturalManglish("അവൻ കമ്പ്യൂട്ടർ പഠിച്ചു മടങ്ങി.", cfg)
+	t.Logf("Voicing/loanword -> %q", s3)
+	low3 := strings.ToLower(s3)
+	if !strings.Contains(low3, "computer") || (!strings.Contains(low3, "padich") && !strings.Contains(low3, "padicch")) || !strings.Contains(low3, "madang") {
+		t.Errorf("expected natural voicing/loanwords (computer, padichu/padicchu, madangi), got %q", s3)
+	}
+}

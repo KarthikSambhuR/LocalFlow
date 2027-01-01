@@ -1256,15 +1256,89 @@ export async function setupModelsSettings() {
       const modelMap = {};
       allModels.forEach(m => { modelMap[m.id] = m; });
 
+      const spokenLangs = (Array.isArray(cfg?.tinyasr_spoken_languages) && cfg.tinyasr_spoken_languages.length > 0)
+        ? cfg.tinyasr_spoken_languages
+        : ['en', 'ml'];
+      const tinyLangLabelByCode = Object.fromEntries(TINYASR_LANGUAGES.map(l => [l.value, l.label]));
+      const indicLangSet = new Set(INDIC_TRANSCRIBE_LANGUAGES.map(l => l.value));
+      const tinyLangSet = new Set(TINYASR_LANGUAGES.filter(l => l.value !== 'auto').map(l => l.value));
+      const parakeetLangSet = new Set(['en', 'bg', 'hr', 'cs', 'da', 'nl', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'es', 'sv', 'uk']);
+      const whistleLangSet = new Set(['en', 'de', 'fr', 'es', 'it', 'nl', 'pl']);
+
+      const getFamilySupportedSpoken = (fam) => {
+        if (fam.type !== 'whisper') return { supported: spokenLangs, all: true, badge: '' };
+        let supported = [];
+        switch (fam.familyId) {
+          case 'telegram-tinyasr':
+            supported = spokenLangs.filter(c => tinyLangSet.has(c));
+            break;
+          case 'indic-transcribe-core':
+          case 'indic-transcribe-flex':
+            supported = spokenLangs.filter(c => indicLangSet.has(c));
+            break;
+          case 'parakeet-tdt':
+          case 'parakeet-redux':
+            supported = spokenLangs.filter(c => parakeetLangSet.has(c));
+            break;
+          case 'cactus-whistle':
+            supported = spokenLangs.filter(c => whistleLangSet.has(c));
+            break;
+          case 'indic-conformer':
+            supported = spokenLangs.filter(c => c === 'ml');
+            break;
+          default:
+            // Whisper multilingual & Gemma Audio support all spoken languages
+            supported = [...spokenLangs];
+            break;
+        }
+        const names = supported.map(c => tinyLangLabelByCode[c] || c);
+        let badge = '';
+        if (supported.length === 0) {
+          badge = 'Incompatible language';
+        } else if (supported.length === spokenLangs.length) {
+          badge = spokenLangs.length >= 2 ? 'All your languages' : names[0];
+        } else {
+          badge = `${names.join(', ')} only`;
+        }
+        return { supported, all: supported.length === spokenLangs.length, badge };
+      };
+
       // Clear containers
       if (modelsDownloadedSTT) modelsDownloadedSTT.innerHTML = '';
       if (modelsDownloadedLLM) modelsDownloadedLLM.innerHTML = '';
       if (modelsAvailableSTT) modelsAvailableSTT.innerHTML = '';
       if (modelsAvailableLLM) modelsAvailableLLM.innerHTML = '';
 
+      // Unified "Languages You Speak" bar at top of Speech-to-Text models
+      if (modelsDownloadedSTT) {
+        const bar = document.createElement('div');
+        bar.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:12px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border);';
+        const langChips = spokenLangs.map(c => `<span style="display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;background:var(--accent-soft);color:var(--text-primary);font-size:12px;font-weight:600;">${escapeHtml(tinyLangLabelByCode[c] || c)}</span>`).join('');
+        bar.innerHTML = `
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">Languages you speak</span>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">${langChips}</div>
+          </div>
+          <button type="button" class="unifiedSpokenLangBtn" style="background:var(--text-primary);color:var(--bg-app);border:none;border-radius:999px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;">Change…</button>
+        `;
+        bar.querySelector('.unifiedSpokenLangBtn')?.addEventListener('click', () => {
+          openSpokenLanguagesModal({
+            initialSelected: spokenLangs,
+            allowCancel: true,
+            onSaved: () => renderModels()
+          });
+        });
+        modelsDownloadedSTT.appendChild(bar);
+      }
+
       // Helper to render family card
       // mode: 'downloaded' | 'available'
       const renderFamilyCard = (fam, mode) => {
+        const langSupport = getFamilySupportedSpoken(fam);
+        // Automatically hide models in Available list that don't support ANY of the user's spoken languages
+        if (fam.type === 'whisper' && mode === 'available' && langSupport.supported.length === 0) {
+          return null;
+        }
         // Filter variants based on mode
         const relevantVariants = fam.variants.filter(v => {
           const m = modelMap[v.id];
@@ -1439,7 +1513,18 @@ export async function setupModelsSettings() {
               </select>
               <button type="button" class="tinyASRManageLangBtn" style="background: var(--accent-soft); color: var(--text-primary); border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer;">Choose…</button>
             </div>
-            <div style="font-size: 11.5px; color: var(--text-secondary, #999);">${escapeHtml(tinyASRHint)}</div>
+            <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; width: 100%;">
+              <div style="font-size: 11.5px; color: var(--text-secondary, #999);">${escapeHtml(tinyASRHint)}</div>
+              ${tinyASRSpoken.includes('ml') ? `
+                <div style="display: inline-flex; align-items: center; gap: 8px;">
+                  <span class="model-variant-selector-label" style="min-width: auto; font-size: 12px;" title="Output Malayalam speech in natural WhatsApp-style Latin letters (Manglish)">Manglish</span>
+                  <label class="toggle-switch" title="Write Malayalam speech in natural conversational Latin letters (Manglish)">
+                    <input type="checkbox" class="tinyASRManglishToggle" ${cfg?.manglish_enabled ? 'checked' : ''} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              ` : ''}
+            </div>
           </div>
         ` : '';
 
@@ -1453,6 +1538,7 @@ export async function setupModelsSettings() {
                 <div class="model-family-name-row">
                   <span class="model-family-name">${fam.name}</span>
                   <span class="model-family-provider-tag">${fam.provider}</span>
+                  ${langSupport.badge ? `<span class="model-family-provider-tag" style="${langSupport.supported.length === 0 ? 'color:#f59e0b;border-color:rgba(245,158,11,0.35);' : (langSupport.all && spokenLangs.length >= 2 ? 'color:#22c55e;border-color:rgba(34,197,94,0.35);' : '')}">${escapeHtml(langSupport.badge)}</span>` : ''}
                   <span class="model-status-pill ${statusClass}" style="${statusText ? '' : 'display: none;'}">${statusText}</span>
                 </div>
                 <div class="model-family-desc">${fam.description}</div>
@@ -1703,6 +1789,18 @@ export async function setupModelsSettings() {
           };
         }
 
+        const tinyASRManglishToggle = card.querySelector('.tinyASRManglishToggle');
+        if (tinyASRManglishToggle) {
+          tinyASRManglishToggle.onchange = async (e) => {
+            e.stopPropagation();
+            if (window.go?.main?.SettingsApp?.SetManglishEnabled) {
+              await window.go.main.SettingsApp.SetManglishEnabled(tinyASRManglishToggle.checked);
+              if (cfg) cfg.manglish_enabled = tinyASRManglishToggle.checked;
+              showToast(`Manglish ${tinyASRManglishToggle.checked ? 'enabled' : 'disabled'}`, 'success', 1800);
+            }
+          };
+        }
+
         const tinyASRManageBtn = card.querySelector('.tinyASRManageLangBtn');
         if (tinyASRManageBtn) {
           tinyASRManageBtn.onclick = (e) => {
@@ -1794,6 +1892,9 @@ export async function setupModelsSettings() {
 
   if (!modelsEventsRegistered && window.runtime?.EventsOn) {
     modelsEventsRegistered = true;
+    window.addEventListener('localflow:spoken-languages-updated', () => {
+      if (latestRenderModels) latestRenderModels();
+    });
     window.runtime.EventsOn('model-download-progress', (id, percent, speed, eta) => {
       const fill = document.getElementById(`bar-${id}`);
       const txt = document.getElementById(`text-${id}`);

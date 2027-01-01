@@ -1761,6 +1761,7 @@ func (a *App) transcribe() {
 	timedWords := a.lastTimedWords
 	a.mutex.Unlock()
 	confProfile := BuildConfidenceProfile(timedWords)
+	convertedToManglish := false
 	if !isBlank {
 		// L1 + deterministic accuracy pipeline (<1ms): Unicode NFC, Malayalam chillu & script spacing,
 		// disfluencies, stutters, voice commands, ITN, and homophones.
@@ -1775,19 +1776,26 @@ func (a *App) transcribe() {
 		}
 		// Re-apply L1 script spacing guard after L2/L3 punctuation edits
 		result = ApplyScriptSpacingGuard(result)
-		// Conversational style-adaptive Manglish conversion (<0.5 ms, works offline with or without LLM)
+		// Run English phonetic dictionary BEFORE Manglish conversion so Malayalam-origin words
+		// (like "Machane") are NEVER fuzzy-matched into English words (like "Machine").
+		if cfg.PhoneticDictEnabled {
+			result = ApplyPhoneticDictionaryWithConfidence(result, combinedDict, confProfile)
+		}
+		// Neural + Aksharantar style-adaptive Manglish conversion (<3 ms, works offline with zero LLM hallucination)
 		if cfg.ManglishEnabled && hasMalayalamScript(result) {
 			result = ConvertToNaturalManglish(result, cfg)
+			convertedToManglish = true
 		}
 		if cfg.SelfLearningEnabled {
 			result, appliedLearned = ApplyLearnedPersonalizationWithConfidence(result, activeAppCtx.Category, confProfile)
 		}
-		if cfg.PhoneticDictEnabled {
-			result = ApplyPhoneticDictionaryWithConfidence(result, combinedDict, confProfile)
-		}
 	}
 	if !isBlank && cfg.LLMEnabled {
-		if shouldSkipS1Mini(result, cfg, useConformer) {
+		if convertedToManglish {
+			// Dedicated neural+lexicon Manglish engine already converted Malayalam accurately;
+			// skip general-purpose LLM so it cannot hallucinate English lookalikes (e.g. Machane -> Machine).
+			fmt.Println("[LLM] Skipping general LLM after dedicated Manglish conversion to prevent English hallucinations")
+		} else if shouldSkipS1Mini(result, cfg, useConformer) {
 			fmt.Println("[LLM] Skipping English-only S1-Mini for non-English/code-mixed/Manglish transcript")
 		} else {
 			runtime.EventsEmit(a.ctx, "recording-state", "refining")
@@ -2788,7 +2796,8 @@ func (a *App) transcribeChunk(chunk []float32) string {
 			fmt.Printf("[Needle Whistle] Load error: %v\n", err)
 			return ""
 		}
-		text, err := TranscribeNeedleWhistleWithKeywords(whisperBuf, "", hotwords)
+		whistleLang := whistleLanguageForConfig(cfg)
+		text, err := TranscribeNeedleWhistleWithKeywords(whisperBuf, whistleLang, hotwords)
 		if err != nil {
 			fmt.Println("[Needle Whistle] Chunk transcription failed:", err)
 			return ""
@@ -2849,7 +2858,7 @@ func (a *App) transcribeChunk(chunk []float32) string {
 	if strings.HasSuffix(cfg.ActiveModel, ".en.bin") {
 		wParams.language = nil
 	} else {
-		langC = C.CString(whisperLanguageCode(cfg.ActiveModel))
+		langC = C.CString(whisperLanguageForConfig(cfg))
 		wParams.language = langC
 	}
 	// Do not pass raw screen/clipboard/OCR dumps into Whisper's initial_prompt:
@@ -3034,6 +3043,37 @@ func (a *App) waitForLLMServerPort(timeout time.Duration) int {
 	return 0
 }
 
+func whistleLanguageForConfig(cfg Config) string {
+	supported := map[string]bool{"en": true, "de": true, "fr": true, "es": true, "it": true, "nl": true, "pl": true}
+	var matched []string
+	for _, code := range effectiveTinyASRSpokenLanguages(cfg) {
+		if supported[code] {
+			matched = append(matched, code)
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	return ""
+}
+
+func whisperLanguageForConfig(cfg Config) string {
+	base := whisperLanguageCode(cfg.ActiveModel)
+	if base != "auto" {
+		return base
+	}
+	spoken := effectiveTinyASRSpokenLanguages(cfg)
+	if len(spoken) == 1 {
+		code := spoken[0]
+		// Normalize TinyASR script-tagged codes to Whisper ISO-639-1 codes
+		if idx := strings.IndexAny(code, "-_"); idx > 0 {
+			code = code[:idx]
+		}
+		return strings.ToLower(code)
+	}
+	return "auto"
+}
+
 func buildGemmaAudioChunkPrompt(cfg Config) string {
 	lang := strings.TrimSpace(cfg.GemmaAudioLanguage)
 	if lang == "" {
@@ -3045,7 +3085,17 @@ func buildGemmaAudioChunkPrompt(cfg Config) string {
 		target = lang
 	}
 	prompt := "Transcribe the following speech segment in " + target + ". Keep every language switch and English technical term in its exact spoken language and script. NEVER translate between languages. Write numbers as digits. Return just the transcript with punctuation. Do not summarize or answer questions. For silence return [silence]."
-	if cfg.GemmaAudioManglish {
+	if strings.EqualFold(lang, "auto") {
+		spoken := effectiveTinyASRSpokenLanguages(cfg)
+		if len(spoken) > 0 {
+			names := make([]string, 0, len(spoken))
+			for _, c := range spoken {
+				names = append(names, tinyASRLangDisplayName(c))
+			}
+			prompt += " The speaker uses only these language(s): " + strings.Join(names, ", ") + "."
+		}
+	}
+	if cfg.GemmaAudioManglish || cfg.ManglishEnabled {
 		prompt += " Write Malayalam words in natural conversational Latin letters (Manglish, e.g. 'njan' not 'njaan'), keeping English words unchanged and never translating Malayalam into English."
 	}
 	return prompt
