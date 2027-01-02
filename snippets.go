@@ -22,14 +22,21 @@ var (
 	snippetCacheLoaded  bool
 	snippetCacheDataVer int64
 	snippetByNorm       map[string]VoiceSnippet
+	snippetMultiList    []voiceSnippetEntry
 	snippetMaxWords     int
 )
+
+type voiceSnippetEntry struct {
+	words   []string
+	snippet VoiceSnippet
+}
 
 func invalidateSnippetCache() {
 	snippetCacheMu.Lock()
 	snippetCacheLoaded = false
 	snippetCacheDataVer = 0
 	snippetByNorm = nil
+	snippetMultiList = nil
 	snippetMaxWords = 0
 	snippetCacheMu.Unlock()
 }
@@ -56,6 +63,7 @@ func ensureSnippetCacheLoaded() {
 	snippetCacheMu.RUnlock()
 
 	byNorm := make(map[string]VoiceSnippet)
+	var multiList []voiceSnippetEntry
 	maxW := 1
 
 	if db != nil {
@@ -73,7 +81,11 @@ func ensureSnippetCacheLoaded() {
 				if err := rows.Scan(&s.ID, &norm, &s.Trigger, &s.Expansion, &en, &s.CreatedAt); err == nil {
 					s.Enabled = en != 0
 					byNorm[norm] = s
-					if wc := len(strings.Fields(norm)); wc > maxW {
+					wf := strings.Fields(norm)
+					if len(wf) >= 2 {
+						multiList = append(multiList, voiceSnippetEntry{words: wf, snippet: s})
+					}
+					if wc := len(wf); wc > maxW {
 						maxW = wc
 					}
 				}
@@ -83,6 +95,7 @@ func ensureSnippetCacheLoaded() {
 
 	snippetCacheMu.Lock()
 	snippetByNorm = byNorm
+	snippetMultiList = multiList
 	snippetMaxWords = maxW
 	snippetCacheDataVer = curVer
 	snippetCacheLoaded = true
@@ -180,6 +193,7 @@ func ApplyVoiceSnippets(text string) string {
 
 	snippetCacheMu.RLock()
 	byNorm := snippetByNorm
+	multiList := snippetMultiList
 	maxW := snippetMaxWords
 	snippetCacheMu.RUnlock()
 
@@ -223,6 +237,9 @@ func ApplyVoiceSnippets(text string) string {
 			}
 			key := strings.Join(normParts, " ")
 			snip, ok := byNorm[key]
+			if !ok && span >= 2 && len(multiList) > 0 {
+				snip, ok = matchSnippetPhonetic(normParts, multiList)
+			}
 			if !ok {
 				continue
 			}
@@ -258,6 +275,91 @@ func ApplyVoiceSnippets(text string) string {
 		return text
 	}
 	return strings.Join(out, " ")
+}
+
+// matchSnippetPhonetic handles high-precision phonetic ASR slips inside multi-word
+// snippet triggers (e.g. "paste my email" misheard as "based my email" or "base my email").
+// Requires all words except at most 1 to match verbatim, and the differing word to be
+// phonetically close (sharing consonant skeleton or high weighted similarity).
+func matchSnippetPhonetic(spoken []string, entries []voiceSnippetEntry) (VoiceSnippet, bool) {
+	n := len(spoken)
+	if n < 2 {
+		return VoiceSnippet{}, false
+	}
+	var best VoiceSnippet
+	bestScore := 0.0
+	for _, e := range entries {
+		if len(e.words) != n {
+			continue
+		}
+		mismatches := 0
+		mismatchIdx := -1
+		for i := 0; i < n; i++ {
+			if spoken[i] != e.words[i] {
+				mismatches++
+				mismatchIdx = i
+				if mismatches > 1 {
+					break
+				}
+			}
+		}
+		if mismatches != 1 {
+			continue
+		}
+		sw := spoken[mismatchIdx]
+		tw := e.words[mismatchIdx]
+		if len(sw) < 3 || len(tw) < 3 {
+			continue
+		}
+		sim := wordSimilarity(sw, tw)
+		pkMatch := phoneticKey(sw) == phoneticKey(tw) && phoneticKey(sw) != ""
+		// Handle voiceless/voiced stop confusions (paste <-> based/base/paced/baste)
+		if pkMatch || sim >= 0.68 || isVoicingPair(sw, tw) {
+			score := sim
+			if pkMatch {
+				score += 0.15
+			}
+			if score > bestScore {
+				bestScore = score
+				best = e.snippet
+			}
+		}
+	}
+	if bestScore > 0 {
+		return best, true
+	}
+	return VoiceSnippet{}, false
+}
+
+func isVoicingPair(a, b string) bool {
+	normVoice := func(s string) string {
+		var sb strings.Builder
+		for _, r := range strings.ToLower(s) {
+			switch r {
+			case 'b':
+				sb.WriteByte('p')
+			case 'd':
+				sb.WriteByte('t')
+			case 'g':
+				sb.WriteByte('k')
+			case 'v':
+				sb.WriteByte('f')
+			case 'z':
+				sb.WriteByte('s')
+			case 'c':
+				sb.WriteByte('s')
+			default:
+				sb.WriteRune(r)
+			}
+		}
+		return sb.String()
+	}
+	na, nb := normVoice(a), normVoice(b)
+	if na == nb {
+		return true
+	}
+	// Allow 1-char edit after voicing normalization (e.g. "base" -> "pase" vs "paste")
+	return editDistanceAtMost1(na, nb)
 }
 
 func normalizeSnippetPhrase(s string) string {
